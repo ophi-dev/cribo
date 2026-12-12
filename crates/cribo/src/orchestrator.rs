@@ -16,12 +16,13 @@ use crate::{
         ResolutionStrategy,
     },
     code_generator::{Bundler, phases::orchestrator::PhaseOrchestrator},
-    config::Config,
+    config::{Config, SourceMapMode},
     dependency_graph::DependencyGraph,
     import_rewriter::{ImportDeduplicationStrategy, ImportRewriter},
     module_facts::ModuleFacts,
     requirement_resolver::RequirementResolver,
     resolver::{ImportOrigin, ModuleId, ModuleResolver},
+    source_map::{ProvenanceResolver, SourceMapOptions, build_source_map},
     symbol_conflict_resolver::SymbolConflictResolver,
     tree_shaking::TreeShaker,
     types::FxIndexMap,
@@ -36,6 +37,234 @@ static EMPTY_PARSED_MODULE: OnceLock<ruff_python_parser::Parsed<ModModule>> = On
 fn get_empty_parsed_module() -> &'static ruff_python_parser::Parsed<ModModule> {
     EMPTY_PARSED_MODULE
         .get_or_init(|| ruff_python_parser::parse_module("").expect("Failed to parse empty module"))
+}
+
+/// Resolve the final file link even when its target has yet to be created.
+/// The runtime anchors source paths and sibling maps at the real bundle.
+fn mapped_output_target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    while target.is_symlink() {
+        match fs::canonicalize(&target) {
+            Ok(real) => return Ok(real),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let link = fs::read_link(&target)?;
+                target.pop();
+                target.push(link);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(target)
+}
+
+/// Path of the source map file for a bundle output path (`bundle.py` → `bundle.py.map`).
+fn source_map_path_for(output_path: &Path) -> PathBuf {
+    let mut file_name = output_path.file_name().map_or_else(
+        || std::ffi::OsString::from("bundle.py"),
+        std::ffi::OsStr::to_os_string,
+    );
+    file_name.push(".map");
+    output_path.with_file_name(file_name)
+}
+
+/// Collision-resistant, unpredictable suffix for a staged map file.
+///
+/// In a shared writable directory a predictable temp name (e.g. PID-derived)
+/// could be pre-created by another local user, turning every `create_new`
+/// attempt into a denial of service. The suffix hashes process identity, an
+/// ASLR-randomized stack address, wall-clock nanoseconds, and the attempt
+/// counter — not guessable ahead of time, and fresh entropy per retry. This
+/// names a transient file only; deterministic-output rules are unaffected.
+fn staging_suffix(attempt: u32) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let stack_probe = 0_u8;
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(attempt.to_le_bytes());
+    hasher.update((&raw const stack_probe as usize).to_le_bytes());
+    if let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.update(elapsed.as_secs().to_le_bytes());
+        hasher.update(elapsed.subsec_nanos().to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        write!(hex, "{byte:02x}").expect("Writing to String never fails");
+    }
+    hex
+}
+
+/// Stage the source map into a collision-resistant temp file next to `map_path`.
+///
+/// The file is opened with `create_new` (`O_EXCL` semantics), which neither
+/// follows a pre-planted symlink nor truncates an existing file — a requirement
+/// for outputs in shared sticky directories, where a temp name could otherwise
+/// be predicted and pointed elsewhere. Names are unpredictable (see
+/// [`staging_suffix`]) and collisions retry with fresh entropy, which also
+/// keeps concurrent builds from stomping each other's staged map.
+///
+/// The staged file is born `0600` on Unix (mode set atomically at `open(2)`
+/// time), so no other user can grab a readable handle between creation and a
+/// later `chmod`. When a previous map exists *and is owned by this user*, its
+/// permissions are then copied onto the staged file before any content is
+/// written, so a restricted map (e.g. 0600 protecting `sourcesContent`) stays
+/// restricted across rebuilds — while a foreign pre-created file in a shared
+/// sticky directory cannot force a permissive mode. Otherwise the file keeps
+/// `0600`; after the rename the map is owner-only by default, and users who
+/// want it world-readable can `chmod` it once — the permissions persist
+/// across subsequent rebuilds.
+fn stage_map_file(map_path: &Path, map_json: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+
+    /// Owning uid on Unix; constant elsewhere (no ownership model to check).
+    #[cfg(unix)]
+    fn uid_of(metadata: &fs::Metadata) -> u32 {
+        use std::os::unix::fs::MetadataExt as _;
+        metadata.uid()
+    }
+    #[cfg(not(unix))]
+    fn uid_of(_metadata: &fs::Metadata) -> u32 {
+        0
+    }
+
+    let mut attempt = 0_u32;
+    loop {
+        let tmp_path = map_path.with_file_name(format!(".cribo-{}.tmp", staging_suffix(attempt)));
+        let mut open_options = fs::OpenOptions::new();
+        open_options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            open_options.mode(0o600);
+        }
+        match open_options.open(&tmp_path) {
+            Ok(mut file) => {
+                // symlink_metadata: an attacker-planted symlink at the map
+                // path must not decide the staged file's permissions. On Unix
+                // the previous map must also be owned by the same uid as the
+                // staged file (i.e. this process): in a shared sticky
+                // directory anyone can pre-create a world-readable file at
+                // the predictable final path, and inheriting its mode would
+                // expose `sourcesContent` before the rename even fails.
+                let staged_uid = uid_of(&file.metadata()?);
+                let write_result = fs::symlink_metadata(map_path)
+                    .ok()
+                    .filter(fs::Metadata::is_file)
+                    .filter(|metadata| uid_of(metadata) == staged_uid)
+                    .map_or(Ok(()), |metadata| {
+                        file.set_permissions(metadata.permissions())
+                    })
+                    .and_then(|()| file.write_all(map_json.as_bytes()))
+                    .and_then(|()| file.flush());
+                if let Err(err) = write_result {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                return Ok(tmp_path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 1024 => {
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// A stable lock must outlive replacement of either output inode. Unix can
+/// lock the parent directory directly. On Windows use a persistent lock file
+/// in the user's temporary directory, keyed by the canonical directory.
+fn publication_lock(directory: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        fs::File::open(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        use sha2::{Digest as _, Sha256};
+
+        let digest = Sha256::digest(directory.as_os_str().as_encoded_bytes());
+        let mut name = String::from("cribo-");
+        for byte in digest {
+            write!(name, "{byte:02x}").expect("writing to a string cannot fail");
+        }
+        name.push_str(".lock");
+        let path = std::env::temp_dir().join(name);
+        fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    }
+}
+
+/// Keep the old bundle inode available until both new files are published.
+/// A hard link preserves even a write-only file without copying its contents.
+fn publish_mapped_bundle(path: &Path, code: &str, staged: &Path, map: &Path) -> Result<()> {
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory = fs::canonicalize(parent)?;
+    let lock = publication_lock(&directory)?;
+    lock.lock()?;
+    anyhow::ensure!(
+        !map.is_dir(),
+        "Map destination is a directory: {}",
+        map.display()
+    );
+
+    let previous = if path.try_exists()? {
+        // Check the same write permission an in-place rebuild would require.
+        let file = fs::File::options().write(true).open(path)?;
+        let metadata = file.metadata()?;
+        anyhow::ensure!(metadata.is_file(), "Expected a file at {}", path.display());
+        Some(metadata.permissions())
+    } else {
+        None
+    };
+    // Keep the owner-only staging mode on first publication. On rebuild,
+    // copy the existing permissions only after the new contents are complete.
+    let mut next = tempfile::Builder::new()
+        .prefix(".cribo-")
+        .tempfile_in(&directory)?;
+    next.write_all(code.as_bytes())?;
+    next.flush()?;
+    let backup = if let Some(permissions) = previous {
+        next.as_file().set_permissions(permissions)?;
+        let backup = next.path().with_extension("bak");
+        fs::hard_link(path, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+    if let Err(err) = next.into_temp_path().persist(path) {
+        if let Some(backup) = backup {
+            fs::remove_file(backup)?;
+        }
+        return Err(err).with_context(|| format!("Failed to publish {}", path.display()));
+    }
+    if let Err(err) = fs::rename(staged, map) {
+        if let Some(backup) = backup {
+            fs::rename(&backup, path).with_context(|| {
+                format!(
+                    "Map publication failed ({err}), previous bundle preserved at {}",
+                    backup.display()
+                )
+            })?;
+        } else {
+            fs::remove_file(path)?;
+        }
+        return Err(err)
+            .with_context(|| format!("Failed to publish source map file: {}", map.display()));
+    }
+    if let Some(backup) = backup {
+        fs::remove_file(backup)?;
+    }
+    Ok(())
 }
 
 /// Type alias for module processing queue
@@ -70,6 +299,16 @@ struct StaticBundleParams<'a> {
     graph: &'a DependencyGraph,
     circular_dep_analysis: Option<&'a CircularDependencyAnalysis>,
     tree_shaker: Option<&'a TreeShaker<'a>>,
+    /// Output file path when writing to disk; `None` for stdout output.
+    /// Used for the source map `file` field and source path relativization.
+    output_path: Option<&'a Path>,
+}
+
+/// Result of static bundle emission: the code plus an optional source map JSON.
+struct EmittedBundle {
+    code: String,
+    /// Source Map v3 JSON, present when `Config::sourcemap` is enabled.
+    source_map: Option<String>,
 }
 
 /// Context for dependency building operations
@@ -601,14 +840,32 @@ impl BundleOrchestrator {
 
         // Generate bundled code
         info!("Using hybrid static bundler");
-        let bundled_code = self.emit_static_bundle(&StaticBundleParams {
+        let emitted = self.emit_static_bundle(&StaticBundleParams {
             sorted_module_ids: &sorted_module_ids,
             parsed_modules: Some(&parsed_modules),
             resolver: &resolver,
             graph: &graph,
             circular_dep_analysis: circular_dep_analysis.as_ref(),
             tree_shaker: tree_shaker.as_ref(),
+            output_path: None,
         })?;
+        let mut bundled_code = emitted.code;
+
+        // Bake the map digest into the runtime prologue (or blank the
+        // placeholder when no map was produced).
+        if self.config.sourcemap.is_some() {
+            bundled_code =
+                crate::source_map::apply_map_digest(&bundled_code, emitted.source_map.as_deref());
+        }
+
+        // Stdout output can only carry an inline map; other modes are rejected
+        // at CLI validation time.
+        if self.config.sourcemap == Some(SourceMapMode::Inline)
+            && let Some(map_json) = emitted.source_map.as_deref()
+        {
+            bundled_code.push('\n');
+            bundled_code.push_str(&crate::source_map::inline_source_mapping_comment(map_json));
+        }
 
         // Generate requirements.txt if requested
         if emit_requirements {
@@ -660,24 +917,84 @@ impl BundleOrchestrator {
 
         // Generate bundled code
         info!("Using hybrid static bundler");
-        let bundled_code = self.emit_static_bundle(&StaticBundleParams {
+        let target = self
+            .config
+            .sourcemap
+            .map(|_| mapped_output_target(output_path))
+            .transpose()
+            .with_context(|| format!("Failed to resolve output file: {}", output_path.display()))?;
+        let bundle_path = target.as_deref().unwrap_or(output_path);
+        let emitted = self.emit_static_bundle(&StaticBundleParams {
             sorted_module_ids: &sorted_module_ids,
             parsed_modules: Some(&parsed_modules), // Use pre-parsed modules to avoid double parsing
             resolver: &resolver,
             graph: &graph,
             circular_dep_analysis: circular_dep_analysis.as_ref(),
             tree_shaker: tree_shaker.as_ref(),
+            output_path: Some(bundle_path),
         })?;
+        let mut bundled_code = emitted.code;
+
+        // Bake the map digest into the runtime prologue (or blank the
+        // placeholder when no map was produced): the digest lives inside the
+        // executing code itself, immune to on-disk replacement.
+        if self.config.sourcemap.is_some() {
+            bundled_code =
+                crate::source_map::apply_map_digest(&bundled_code, emitted.source_map.as_deref());
+        }
+
+        // Apply the configured source map delivery mode. The map file itself is
+        // written only after the bundle write succeeds, so a failed run never
+        // leaves an orphaned (and potentially stale) map next to an old bundle.
+        let mut pending_map: Option<(PathBuf, &str)> = None;
+        if let (Some(mode), Some(map_json)) = (self.config.sourcemap, emitted.source_map.as_deref())
+        {
+            match mode {
+                SourceMapMode::Linked | SourceMapMode::External => {
+                    let map_path = source_map_path_for(bundle_path);
+                    if mode == SourceMapMode::Linked {
+                        let map_file_name =
+                            map_path.file_name().unwrap_or_else(|| map_path.as_os_str());
+                        bundled_code.push('\n');
+                        bundled_code.push_str(&crate::source_map::linked_source_mapping_comment(
+                            map_file_name,
+                        ));
+                    }
+                    pending_map = Some((map_path, map_json));
+                }
+                SourceMapMode::Inline => {
+                    bundled_code.push('\n');
+                    bundled_code
+                        .push_str(&crate::source_map::inline_source_mapping_comment(map_json));
+                }
+            }
+        }
 
         // Generate requirements.txt if requested
         if emit_requirements {
             self.write_requirements_file(&sorted_module_ids, &resolver, &graph, output_path)?;
         }
 
-        // Write output file
-        fs::write(output_path, bundled_code)
-            .with_context(|| format!("Failed to write output file: {}", output_path.display()))?;
-
+        // Stage first so a staging failure leaves both previous outputs intact.
+        // Serialize the two publication steps for concurrent mapped builds.
+        if let Some((map_path, map_json)) = pending_map {
+            let tmp_path = stage_map_file(&map_path, map_json).with_context(|| {
+                format!(
+                    "Failed to stage source map file next to: {}",
+                    map_path.display()
+                )
+            })?;
+            publish_mapped_bundle(bundle_path, &bundled_code, &tmp_path, &map_path).inspect_err(
+                |_| {
+                    let _ = fs::remove_file(&tmp_path);
+                },
+            )?;
+            info!("Source map written to: {}", map_path.display());
+        } else {
+            fs::write(bundle_path, bundled_code).with_context(|| {
+                format!("Failed to write output file: {}", output_path.display())
+            })?;
+        }
         info!("Bundle written to: {}", output_path.display());
 
         Ok(())
@@ -1955,7 +2272,7 @@ impl BundleOrchestrator {
     }
 
     /// Emit bundle using static bundler (no exec calls)
-    fn emit_static_bundle(&mut self, params: &StaticBundleParams<'_>) -> Result<String> {
+    fn emit_static_bundle(&mut self, params: &StaticBundleParams<'_>) -> Result<EmittedBundle> {
         // First, detect and resolve conflicts after all modules have been analyzed
         let conflicts = self.conflict_resolver.detect_and_resolve_conflicts();
         if !conflicts.is_empty() {
@@ -2034,7 +2351,7 @@ impl BundleOrchestrator {
         }
 
         // Bundle all modules using the phase-based orchestrator
-        let bundled_ast = PhaseOrchestrator::bundle(
+        let mut bundled_ast = PhaseOrchestrator::bundle(
             &mut static_bundler,
             &crate::code_generator::BundleParams {
                 modules: &module_asts,
@@ -2047,6 +2364,14 @@ impl BundleOrchestrator {
                 python_version: self.config.python_version().unwrap_or(10),
             },
         );
+
+        // Inject the traceback-remapping runtime before code generation so the
+        // emitted text and the bundled AST stay structurally aligned for the
+        // source map extraction walk.
+        if let Some(mode) = self.config.sourcemap {
+            crate::source_map::inject_runtime_prologue(&mut bundled_ast, mode);
+        }
+        let bundled_ast = bundled_ast;
 
         // Generate Python code from AST
         let empty_parsed = get_empty_parsed_module();
@@ -2082,8 +2407,86 @@ impl BundleOrchestrator {
             String::new(), // Empty line
         ];
         final_output.extend(code_parts);
+        let code = final_output.join("\n");
 
-        Ok(final_output.join("\n"))
+        // Extract source map when enabled: re-parse the emitted code and walk it
+        // in parallel with the bundled AST (which carries node provenance).
+        let source_map = self
+            .config
+            .sourcemap
+            .map(|_| self.extract_source_map(&code, &bundled_ast, params, &static_bundler))
+            .transpose()?;
+
+        Ok(EmittedBundle { code, source_map })
+    }
+
+    /// Build the Source Map v3 JSON for an emitted bundle.
+    fn extract_source_map(
+        &self,
+        code: &str,
+        bundled_ast: &ModModule,
+        params: &StaticBundleParams<'_>,
+        bundler: &Bundler<'_>,
+    ) -> Result<String> {
+        let parsed_modules = params
+            .parsed_modules
+            .context("source map generation requires parsed module data")?;
+
+        // Node indices encode ordinals rather than module IDs. Verify the
+        // complete registration order against the indexed ASTs before use.
+        let indexed = bundler
+            .module_asts
+            .as_ref()
+            .context("source map generation requires indexed modules")?;
+        anyhow::ensure!(
+            indexed
+                .keys()
+                .eq(parsed_modules.iter().map(|module| &module.0)),
+            "source map module order differs from AST indexing order"
+        );
+        let mut provenance = ProvenanceResolver::default();
+        for (module_id, _imports, _ast, source) in parsed_modules {
+            let path = params
+                .resolver
+                .get_module_path(*module_id)
+                .unwrap_or_else(|| {
+                    let name = params
+                        .resolver
+                        .get_module_name(*module_id)
+                        .unwrap_or_else(|| format!("module_{}", module_id.as_u32()));
+                    PathBuf::from(&name)
+                });
+            let path = fs::canonicalize(&path)
+                .or_else(|_| std::path::absolute(&path))
+                .unwrap_or(path);
+            provenance.push_module(path, source.clone());
+        }
+
+        let file_name = params.output_path.and_then(Path::file_name).map_or_else(
+            || "<stdout>".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        // Source paths are relative to the directory the map lives in (the
+        // output directory). For stdout output the bundle's eventual location
+        // is unknown, so paths stay absolute.
+        let base_dir = params.output_path.and_then(Path::parent).map(|dir| {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            fs::canonicalize(dir)
+                .or_else(|_| std::path::absolute(dir))
+                .unwrap_or_else(|_| dir.to_path_buf())
+        });
+
+        let options = SourceMapOptions {
+            file: &file_name,
+            include_contents: self.config.include_sources_content(),
+            base_dir: base_dir.as_deref(),
+        };
+        build_source_map(code, bundled_ast, &provenance, &options)
+            .context("failed to generate requested source map")
     }
 
     /// Generate requirements.txt content from third-party imports
@@ -2311,6 +2714,157 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// Losing a staged map immediately before rename restores the old pair.
+    #[test]
+    fn failed_map_rename_restores_bundle() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("app.py");
+        let map = source_map_path_for(&path);
+        fs::write(&path, "previous bundle")?;
+        fs::write(&map, "previous map")?;
+        assert!(publish_mapped_bundle(&path, "new", &dir.path().join("missing"), &map).is_err());
+        assert_eq!(fs::read_to_string(path)?, "previous bundle");
+        assert_eq!(fs::read_to_string(map)?, "previous map");
+        Ok(())
+    }
+
+    /// A failed first build must leave no placeholder bundle.
+    #[test]
+    fn failed_first_map_rename_leaves_no_output() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("app.py");
+        let map = source_map_path_for(&path);
+        assert!(publish_mapped_bundle(&path, "new", &dir.path().join("missing"), &map).is_err());
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    /// Publishing requires write access but never reads back an existing bundle.
+    #[cfg(unix)]
+    #[test]
+    fn rebuild_write_only_bundle() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new()?;
+        let path = dir.path().join("app.py");
+        let map = source_map_path_for(&path);
+        fs::write(&path, "previous bundle")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o200))?;
+        let staged = stage_map_file(&map, "map")?;
+        publish_mapped_bundle(&path, "new", &staged, &map)?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o200);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(fs::read_to_string(path)?, "new");
+        Ok(())
+    }
+
+    /// A competing writer cannot acquire the bundle until the publisher drops its handle.
+    #[test]
+    fn bundle_lock_spans_map_publication() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("bundle.py");
+        fs::write(&path, "previous contents")?;
+        let directory = fs::canonicalize(dir.path())?;
+        let publisher = publication_lock(&directory)?;
+        publisher.lock()?;
+        fs::write(&path, "new")?;
+        let competitor = publication_lock(&directory)?;
+        assert!(matches!(
+            competitor.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(publisher);
+        competitor.try_lock()?;
+        drop(competitor);
+        assert_eq!(fs::read_to_string(path)?, "new");
+        Ok(())
+    }
+
+    /// End-to-end source map extraction: bundle a three-module project (inlined
+    /// module, wrapper module with side effects, entry) with an inline map and
+    /// verify statement mappings point back at the original files and lines.
+    #[test]
+    fn test_source_map_extraction_end_to_end() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        fs::write(
+            temp_dir.path().join("main.py"),
+            "from utils import add\nimport effects\n\nresult = add(1, 2)\nprint(result, \
+             effects.X)\n",
+        )?;
+        fs::write(
+            temp_dir.path().join("utils.py"),
+            "def add(a, b):\n    total = a + b\n    return total\n",
+        )?;
+        // The print side effect forces this module onto the wrapper path.
+        fs::write(
+            temp_dir.path().join("effects.py"),
+            "print(\"side effect\")\nX = 42\n",
+        )?;
+
+        let config = Config {
+            sourcemap: Some(SourceMapMode::Inline),
+            ..Config::default()
+        };
+        let mut orchestrator = BundleOrchestrator::new(config);
+        let code = orchestrator.bundle_to_string(&temp_dir.path().join("main.py"), false)?;
+
+        // The bundle must end with an inline sourceMappingURL comment.
+        let marker = "# sourceMappingURL=data:application/json;base64,";
+        let marker_pos = code
+            .rfind(marker)
+            .expect("inline source map comment present");
+        let payload = code[marker_pos + marker.len()..].trim_end();
+        let map_bytes = base64_simd::STANDARD
+            .decode_to_vec(payload.as_bytes())
+            .expect("valid base64 payload");
+        let map_json = String::from_utf8(map_bytes).expect("valid UTF-8 source map");
+
+        let map = oxc_sourcemap::SourceMap::from_json_string(&map_json)
+            .expect("valid Source Map v3 JSON");
+        assert_eq!(map.get_file(), Some("<stdout>"));
+        // Inline mode omits sourcesContent by default.
+        assert!(!map_json.contains("sourcesContent"));
+
+        let lookup = map.generate_lookup_table();
+        let find_generated_line = |needle: &str| -> u32 {
+            code.lines()
+                .position(|line| line.trim() == needle)
+                .unwrap_or_else(|| panic!("bundle must contain a line matching `{needle}`"))
+                as u32
+        };
+        let assert_maps_to = |needle: &str, source_suffix: &str, original_line: u32| {
+            let generated_line = find_generated_line(needle);
+            let token = map
+                .lookup_token(&lookup, generated_line, 0)
+                .unwrap_or_else(|| panic!("mapping for `{needle}` on line {generated_line}"));
+            assert_eq!(
+                token.get_dst_line(),
+                generated_line,
+                "`{needle}` must have a mapping on its own line, not inherit an earlier one"
+            );
+            let source = map
+                .get_source(token.get_source_id().expect("source id"))
+                .expect("source path");
+            assert!(
+                source.ends_with(source_suffix),
+                "`{needle}` should map into {source_suffix}, got {source}"
+            );
+            assert_eq!(
+                token.get_src_line(),
+                original_line,
+                "`{needle}` should map to 0-based line {original_line} of {source_suffix}"
+            );
+        };
+
+        // Inlined module: statement nested in a function body.
+        assert_maps_to("return total", "utils.py", 2);
+        // Wrapper module: statement inside the synthesized init function.
+        assert_maps_to("X = 42", "effects.py", 1);
+        // Entry module statement.
+        assert_maps_to("result = add(1, 2)", "main.py", 3);
+
+        Ok(())
+    }
 
     /// External importlib targets recorded during one bundle run must not leak into a
     /// later run on the same orchestrator instance.

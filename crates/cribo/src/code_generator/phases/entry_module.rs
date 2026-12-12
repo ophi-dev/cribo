@@ -439,7 +439,7 @@ mod tests {
             entry_renames: entry_renames.clone(),
         };
 
-        assert!(result.statements.is_empty());
+        assert_eq!(result.statements.len(), 0);
         assert_eq!(result.entry_symbols.len(), 1);
         assert_eq!(result.entry_renames.len(), 1);
     }

@@ -1,5 +1,7 @@
 #![expect(clippy::disallowed_methods)] // insta macros use unwrap internally
 
+#[path = "common/command.rs"]
+mod command;
 mod common;
 
 use std::{
@@ -45,7 +47,7 @@ fn write_test_distribution(
 
 /// Build a Cribo command with deterministic test output.
 fn cribo_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cribo"));
+    let mut command = command::isolated_cribo();
     command
         .env("RUST_LOG", "off")
         .env("CARGO_TERM_COLOR", "never")
@@ -108,6 +110,7 @@ fn get_cli_filters() -> Vec<(&'static str, &'static str)> {
     vec![
         // Normalize file paths - Unix/macOS
         (r"/Volumes/workplace/[^\s]+", "<WORKSPACE>"),
+        (r"/local/home/[^/]+/[^\s]+", "<WORKSPACE>"),
         (r"/home/[^/]+/[^\s]+", "<WORKSPACE>"),
         (r"/Users/[^/]+/[^\s]+", "<WORKSPACE>"),
         // Normalize file paths - Windows
