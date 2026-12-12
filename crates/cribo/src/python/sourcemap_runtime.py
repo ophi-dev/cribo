@@ -199,7 +199,10 @@ def _cribo_sm_import(
             if spec.origin and _getattr(cached_spec, "origin", None) == spec.origin:
                 return cached
             return load_private()
-        if needs_private_import():
+        # Application threads dispatch through the interpreter's threading
+        # module. When that name is free, populate the public cache normally
+        # even if a formatter dependency needs a private copy.
+        if name != "threading" and needs_private_import():
             return load_private()
         finders = _sys.meta_path
         finders.insert(0, finder)

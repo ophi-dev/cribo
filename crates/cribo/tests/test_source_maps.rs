@@ -609,6 +609,33 @@ fn runtime_remaps_thread_crash() {
         "thread traceback must be remapped: {stderr}"
     );
     assert!(stderr.contains("thread kaboom"));
+
+    // The host can have cached a project module needed by the formatter
+    // before either the runtime or the application imports threading.
+    let driver = dir.path().join("driver.py");
+    fs::write(dir.path().join("re.py"), "PROJECT_MODULE = True\n").expect("write project re");
+    fs::write(
+        &driver,
+        format!(
+            r"import sys
+sys.modules.pop('re', None)
+sys.modules.pop('threading', None)
+import re
+assert re.PROJECT_MODULE
+assert 'threading' not in sys.modules
+path = {bundle:?}
+with open(path, 'rb') as source:
+    exec(compile(source.read(), path, 'exec'), {{'__file__': path, '__name__': '__main__'}})
+import threading
+assert sys.excepthook.__self__._threading is threading
+assert sys.modules['re'] is re
+"
+        ),
+    )
+    .expect("write embedding driver");
+    let (ok, stdout, stderr) = run_python(&driver, &[]);
+    assert!(ok && stdout.contains("done"), "{stdout} {stderr}");
+    assert!(stderr.contains("helper.py\", line 5, in inner"), "{stderr}");
 }
 
 #[test]
