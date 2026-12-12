@@ -787,9 +787,9 @@ class _CriboSourceMapRuntime(object):
         for index, (exc, link) in _enumerate(ordered):
             if index > 0:
                 if link == "cause":
-                    write("\nThe above exception was the direct cause of the following " "exception:\n\n")
+                    write("\nThe above exception was the direct cause of the following exception:\n\n")
                 else:
-                    write("\nDuring handling of the above exception, another exception " "occurred:\n\n")
+                    write("\nDuring handling of the above exception, another exception occurred:\n\n")
             tb = traceback_obj if exc is exc_value else _getattr(exc, "__traceback__", None)
             limit = self._effective_tb_limit()
             if tb is not None and (limit is None or limit > 0):
