@@ -41,6 +41,11 @@ jobs:
       - name: Set up Rust toolchain
         run: rustup show
 
+      # Some Ruff fixture paths exceed MAX_PATH inside Cargo's Git checkout.
+      - name: Enable long Git paths for Rust dependencies
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -51,11 +56,11 @@ jobs:
           cache-on-failure: true
 
       - name: 'Install cargo insta'
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-insta
       - name: 'Install cargo nextest'
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-nextest
 
