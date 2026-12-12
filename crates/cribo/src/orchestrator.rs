@@ -39,6 +39,24 @@ fn get_empty_parsed_module() -> &'static ruff_python_parser::Parsed<ModModule> {
         .get_or_init(|| ruff_python_parser::parse_module("").expect("Failed to parse empty module"))
 }
 
+/// Resolve the final file link even when its target has yet to be created.
+/// The runtime anchors source paths and sibling maps at the real bundle.
+fn mapped_output_target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    while target.is_symlink() {
+        match fs::canonicalize(&target) {
+            Ok(real) => return Ok(real),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let link = fs::read_link(&target)?;
+                target.pop();
+                target.push(link);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(target)
+}
+
 /// Path of the source map file for a bundle output path (`bundle.py` → `bundle.py.map`).
 fn source_map_path_for(output_path: &Path) -> PathBuf {
     let mut file_name = output_path.file_name().map_or_else(
@@ -828,6 +846,13 @@ impl BundleOrchestrator {
 
         // Generate bundled code
         info!("Using hybrid static bundler");
+        let target = self
+            .config
+            .sourcemap
+            .map(|_| mapped_output_target(output_path))
+            .transpose()
+            .with_context(|| format!("Failed to resolve output file: {}", output_path.display()))?;
+        let bundle_path = target.as_deref().unwrap_or(output_path);
         let emitted = self.emit_static_bundle(&StaticBundleParams {
             sorted_module_ids: &sorted_module_ids,
             parsed_modules: Some(&parsed_modules), // Use pre-parsed modules to avoid double parsing
@@ -835,7 +860,7 @@ impl BundleOrchestrator {
             graph: &graph,
             circular_dep_analysis: circular_dep_analysis.as_ref(),
             tree_shaker: tree_shaker.as_ref(),
-            output_path: Some(output_path),
+            output_path: Some(bundle_path),
         })?;
         let mut bundled_code = emitted.code;
 
@@ -855,7 +880,7 @@ impl BundleOrchestrator {
         {
             match mode {
                 SourceMapMode::Linked | SourceMapMode::External => {
-                    let map_path = source_map_path_for(output_path);
+                    let map_path = source_map_path_for(bundle_path);
                     if mode == SourceMapMode::Linked {
                         let map_file_name =
                             map_path.file_name().unwrap_or_else(|| map_path.as_os_str());
@@ -888,7 +913,7 @@ impl BundleOrchestrator {
                     map_path.display()
                 )
             })?;
-            let _locked_bundle = write_locked_bundle(output_path, &bundled_code)
+            let _locked_bundle = write_locked_bundle(bundle_path, &bundled_code)
                 .inspect_err(|_| {
                     let _ = fs::remove_file(&tmp_path);
                 })
@@ -910,7 +935,7 @@ impl BundleOrchestrator {
             }
             info!("Source map written to: {}", map_path.display());
         } else {
-            fs::write(output_path, bundled_code).with_context(|| {
+            fs::write(bundle_path, bundled_code).with_context(|| {
                 format!("Failed to write output file: {}", output_path.display())
             })?;
         }

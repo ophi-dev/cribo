@@ -30,111 +30,95 @@ def _cribo_sm_import(
     The bundle's directory can reach `sys.path` several ways: as `sys.path[0]`
     (direct execution), via `PYTHONPATH`, or not at all under `runpy` (where
     `sys.path[0]` is the *driver's* directory) — so the bundle's own path is
-    passed in explicitly and every equivalent entry is removed. The complete
-    resolution/execution window holds the interpreter import lock; while the
-    resolved stdlib module executes, `sys.path` is temporarily the filtered
-    snapshot so its *transitive* imports cannot select adjacent project files.
-    Other imports block on the same lock and never observe that temporary path.
-    Lexical de-duplication works even before `os` is importable (`python -S`);
-    once `os` is available, entries are also compared by absolute path.
-    Non-string entries are kept untouched. (`sys`, `_imp`, and the frozen
-    importlib modules are builtins and cannot be shadowed.)
+    passed in explicitly and every equivalent entry is removed.
+    A temporary finder filters top-level imports only on this thread. Normal
+    Python imports retain their per-module locks, and neither sys.path nor
+    the global import lock needs to be held across module execution.
     """
-    imp_mod = _sys.modules.get("_imp")
-    locked = False
-    if imp_mod is not None:
-        imp_mod.acquire_lock()
-        locked = True
-    try:
-        cached = _sys.modules.get(name)
-        saved_path = _sys.path
-        candidates = []
-        if saved_path and _isinstance(saved_path[0], _str):
-            candidates.append(saved_path[0])
-        if script_path and _isinstance(script_path, _str):
-            cut = script_path.rfind("/")
-            cut_windows = script_path.rfind("\\")
-            if cut_windows > cut:
-                cut = cut_windows
-            candidates.append(script_path[:cut] if cut >= 0 else ".")
-        trimmed = []
-        for candidate in candidates:
-            trimmed.append(candidate.rstrip("/\\") or candidate)
-        filtered = []
-        for entry in saved_path[1:]:
+    saved_path = _sys.path
+    candidates = []
+    if saved_path and _isinstance(saved_path[0], _str):
+        candidates.append(saved_path[0])
+    if script_path and _isinstance(script_path, _str):
+        cut = script_path.rfind("/")
+        cut_windows = script_path.rfind("\\")
+        if cut_windows > cut:
+            cut = cut_windows
+        candidates.append(script_path[:cut] if cut >= 0 else ".")
+    trimmed = []
+    for candidate in candidates:
+        trimmed.append(candidate.rstrip("/\\") or candidate)
+    filtered = []
+    for entry in saved_path[1:]:
+        if _isinstance(entry, _str):
+            if entry in ("", ".", "./"):
+                continue
+            stripped = entry.rstrip("/\\") or entry
+            if stripped in trimmed:
+                continue
+        filtered.append(entry)
+    os_mod = _sys.modules.get("os")
+    if os_mod is not None and trimmed:
+        resolved = []
+        for candidate in trimmed:
+            try:
+                resolved.append(
+                    os_mod.path.normcase(os_mod.path.abspath(candidate or "."))
+                )
+            except _bex:
+                pass
+        kept = []
+        for entry in filtered:
             if _isinstance(entry, _str):
-                if entry in ("", ".", "./"):
-                    continue
-                stripped = entry.rstrip("/\\") or entry
-                if stripped in trimmed:
-                    continue
-            filtered.append(entry)
-        os_mod = _sys.modules.get("os")
-        if os_mod is not None and trimmed:
-            resolved = []
-            for candidate in trimmed:
                 try:
-                    resolved.append(
-                        os_mod.path.normcase(os_mod.path.abspath(candidate or "."))
-                    )
+                    if (
+                        os_mod.path.normcase(os_mod.path.abspath(entry or "."))
+                        in resolved
+                    ):
+                        continue
                 except _bex:
                     pass
-            kept = []
-            for entry in filtered:
-                if _isinstance(entry, _str):
-                    try:
-                        if (
-                            os_mod.path.normcase(os_mod.path.abspath(entry or "."))
-                            in resolved
-                        ):
-                            continue
-                    except _bex:
-                        pass
-                kept.append(entry)
-            filtered = kept
+            kept.append(entry)
+        filtered = kept
 
-        frozen_external = _sys.modules.get("_frozen_importlib_external")
-        frozen_bootstrap = _sys.modules.get("_frozen_importlib")
-        if frozen_external is not None and frozen_bootstrap is not None:
+    bootstrap = _sys.modules["_frozen_importlib"]
+    external = _sys.modules["_frozen_importlib_external"]
+    get_ident = _sys.modules["_thread"].get_ident
+    owner = get_ident()
+
+    class StdlibFinder:
+        def find_spec(self, fullname, path=None, target=None):
+            if path is not None or get_ident() != owner:
+                return None
             spec = (
-                frozen_bootstrap.BuiltinImporter.find_spec(name)
-                or frozen_bootstrap.FrozenImporter.find_spec(name)
-                or frozen_external.PathFinder.find_spec(name, filtered)
+                bootstrap.BuiltinImporter.find_spec(fullname)
+                or bootstrap.FrozenImporter.find_spec(fullname)
+                or external.PathFinder.find_spec(fullname, filtered)
             )
             if spec is None:
-                raise ImportError("cribo runtime could not resolve " + name)
-            # A host may have imported a project module before running the
-            # bundle. Reuse only the module the filtered search would load.
+                raise ModuleNotFoundError(fullname, name=fullname)
+            return spec
+
+    finder = StdlibFinder()
+    # Serialize the cache check with other imports of this particular module.
+    # Never wait for a dependency while holding the interpreter import lock.
+    with bootstrap._ModuleLockManager(name):
+        cached = _sys.modules.get(name)
+        if cached is not None:
+            spec = finder.find_spec(name)
             cached_spec = _getattr(cached, "__spec__", None)
             if spec.origin and _getattr(cached_spec, "origin", None) == spec.origin:
                 return cached
-            module = frozen_bootstrap.module_from_spec(spec)
-            _sys.modules[name] = module
-            _sys.path = filtered
-            try:
-                spec.loader.exec_module(module)
-            except _bex:
-                _sys.modules.pop(name, None)
-                raise
-            finally:
-                _sys.path = saved_path
-                if cached is not None:
-                    _sys.modules[name] = cached
-            return module
-
-        # Fallback for exotic hosts without the frozen importlib modules.
-        _sys.path = filtered
+        finders = _sys.meta_path
+        finders.insert(0, finder)
         try:
             if cached is not None:
-                _sys.modules.pop(name, None)
+                _sys.modules.pop(name)
             return _import(name)
         finally:
-            _sys.path = saved_path
             if cached is not None:
                 _sys.modules[name] = cached
-    finally:
-        if locked:
-            imp_mod.release_lock()
+            finders.remove(finder)
 
 
 class _CriboSmStream(object):
@@ -994,7 +978,7 @@ class _CriboSourceMapRuntime(object):
                                 self._os.path.join(map_dir, source)
                             )
                         filename, lineno = source, mapped[1]
-                        if mapped[2] is not None:
+                        if mapped[2] is not None and not name.startswith("<"):
                             original_name = names.get(mapped[2])
                             if original_name:
                                 name = original_name

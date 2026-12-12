@@ -2001,6 +2001,38 @@ fn truncated_traceback_keeps_pep657_on_unmapped_frames() {
     );
 }
 
+/// Inspect the loader directly to catch lock inversion without hanging the test.
+#[test]
+fn bootstrap_executes_imports_without_global_lock() {
+    let dir = crash_project();
+    let bundle = bundle_crash_project(&dir, "--sourcemap=linked");
+    let driver = dir.path().join("driver.py");
+    fs::write(
+        &driver,
+        format!(
+            r"import _imp, importlib.machinery, runpy, sys
+sys.modules.pop('traceback', None)
+loader = importlib.machinery.SourceFileLoader
+original = loader.exec_module
+def observe(self, module):
+    if module.__name__ == 'traceback':
+        print('global lock held:', _imp.lock_held())
+    return original(self, module)
+loader.exec_module = observe
+runpy.run_path({bundle:?})
+"
+        ),
+    )
+    .expect("write driver");
+    let (ok, stdout, stderr) = run_python(&driver, &[]);
+    assert!(!ok);
+    assert!(
+        stdout.contains("global lock held: False"),
+        "{stdout} {stderr}"
+    );
+    assert_remapped(&stderr);
+}
+
 #[test]
 fn bootstrap_survives_shadowed_transitive_stdlib_imports() {
     // The runtime's own imports resolve through a filtered path snapshot, but
@@ -2087,6 +2119,27 @@ fn runtime_resolves_symlinked_bundle_to_sibling_map() {
     let (ok, _, stderr) = run_python(&link, &[]);
     assert!(!ok);
     assert_remapped(&stderr);
+}
+
+/// Both map modes must follow the output file symlink, including for a new target.
+#[cfg(unix)]
+#[test]
+fn publishing_through_symlink_uses_target_map() {
+    let project = crash_project();
+    let output = TempDir::new().expect("create output directory");
+    let target = output.path().join("real.py");
+    let alias = project.path().join("bundle.py");
+    std::os::unix::fs::symlink(&target, &alias).expect("create output symlink");
+    for mode in ["--sourcemap=linked", "--sourcemap=external"] {
+        bundle_crash_project(&project, mode);
+        assert!(alias.is_symlink());
+        assert!(!project.path().join("bundle.py.map").exists());
+        let json = fs::read_to_string(output.path().join("real.py.map")).expect("target map");
+        assert_map_covers_helper(&json, "real.py");
+        let (ok, _, stderr) = run_python(&alias, &[("CRIBO_SOURCE_MAPS", "1")]);
+        assert!(!ok);
+        assert_remapped(&stderr);
+    }
 }
 
 #[cfg(unix)]
@@ -2313,7 +2366,7 @@ fn renamed_function_frames_use_original_names() {
         ("first.py", "def boom():\n    return \"first\"\n"),
         (
             "second.py",
-            "def boom():\n    raise ValueError(\"renamed function kaboom\")\n",
+            "def boom():\n    return next((lambda: 1 / 0)() for _ in range(1))\n",
         ),
     ]);
     let bundle = bundle_crash_project(&dir, "--sourcemap=linked");
@@ -2335,6 +2388,12 @@ fn renamed_function_frames_use_original_names() {
         stderr.contains("second.py\", line 2, in boom"),
         "traceback names must come from the source map: {stderr}"
     );
+    for name in ["<genexpr>", "<lambda>"] {
+        assert!(
+            stderr.contains(&format!("second.py\", line 2, in {name}")),
+            "{stderr}"
+        );
+    }
     assert!(
         !stderr.contains("in _cribo_"),
         "synthetic conflict-resolution names must not leak: {stderr}"
