@@ -19,7 +19,7 @@ def _cribo_sm_import(
     script_path=None,
     *,
     _sys=_cribo_sys,
-    _list=list,
+    _getattr=getattr,
     _import=__import__,
     _isinstance=isinstance,
     _str=str,
@@ -46,10 +46,8 @@ def _cribo_sm_import(
         imp_mod.acquire_lock()
         locked = True
     try:
-        module = _sys.modules.get(name)
-        if module is not None:
-            return module
-        saved_path = _list(_sys.path)
+        cached = _sys.modules.get(name)
+        saved_path = _sys.path
         candidates = []
         if saved_path and _isinstance(saved_path[0], _str):
             candidates.append(saved_path[0])
@@ -105,6 +103,11 @@ def _cribo_sm_import(
             )
             if spec is None:
                 raise ImportError("cribo runtime could not resolve " + name)
+            # A host may have imported a project module before running the
+            # bundle. Reuse only the module the filtered search would load.
+            cached_spec = _getattr(cached, "__spec__", None)
+            if spec.origin and _getattr(cached_spec, "origin", None) == spec.origin:
+                return cached
             module = frozen_bootstrap.module_from_spec(spec)
             _sys.modules[name] = module
             _sys.path = filtered
@@ -115,14 +118,20 @@ def _cribo_sm_import(
                 raise
             finally:
                 _sys.path = saved_path
+                if cached is not None:
+                    _sys.modules[name] = cached
             return module
 
         # Fallback for exotic hosts without the frozen importlib modules.
         _sys.path = filtered
         try:
+            if cached is not None:
+                _sys.modules.pop(name, None)
             return _import(name)
         finally:
             _sys.path = saved_path
+            if cached is not None:
+                _sys.modules[name] = cached
     finally:
         if locked:
             imp_mod.release_lock()
@@ -265,15 +274,17 @@ class _CriboSourceMapRuntime(object):
         self._threading.excepthook = self.threading_hook
 
     @classmethod
-    def _bootstrap(
-        cls, mode, bundle_file, expected_digest, *, _sm_import=_cribo_sm_import
-    ):
+    def _bootstrap(cls, mode, expected_digest, *, _sm_import=_cribo_sm_import):
         """Import dependencies safely, construct, and install — fail-open.
 
         Any failure (however exotic the host environment) leaves the program
         running without remapping instead of aborting it at startup.
         """
         try:
+            try:
+                bundle_file = __file__
+            except NameError:
+                bundle_file = "<stdin>"
             script = None if bundle_file == "<stdin>" else bundle_file
             runtime = cls(
                 mode,
@@ -912,9 +923,9 @@ class _CriboSourceMapRuntime(object):
 
         `maps_by_file` holds one (table, sources, names, map_dir) tuple per known
         bundle file, so a traceback crossing several stacked cribo bundles
-        remaps every frame. Standard summaries supply PEP 657 position
-        indicators; mapped frames replace their location/source line while
-        retaining those diagnostic lines. Consecutive identical frames
+        remaps every frame. Only unmapped frames keep PEP 657 indicators:
+        generated columns cannot be translated by line-only mappings.
+        Consecutive identical frames
         (recursion) print at most 3 times followed by a "[Previous line repeated
         N more times]" marker. A positive `limit` keeps only the last `limit`
         frames, matching the interpreter's `sys.tracebacklimit` handling.
@@ -948,8 +959,8 @@ class _CriboSourceMapRuntime(object):
                 return None
 
         def emit(entry, frame_index, mapped_frame):
-            rendered_lines = summary_lines(frame_index)
-            if not mapped_frame and rendered_lines:
+            rendered_lines = None if mapped_frame else summary_lines(frame_index)
+            if rendered_lines:
                 for line in rendered_lines:
                     write(line)
                 return
@@ -963,12 +974,6 @@ class _CriboSourceMapRuntime(object):
             source_line = cache[key]
             if source_line:
                 write("    %s\n" % source_line)
-                # The first two standard lines are the original bundle header
-                # and source text. Any remaining lines are PEP 657 carets/ranges,
-                # which remain useful after substituting mapped coordinates.
-                if mapped_frame and rendered_lines and _len(rendered_lines) > 2:
-                    for line in rendered_lines[2:]:
-                        write(line)
 
         while traceback_obj is not None:
             frame = traceback_obj.tb_frame
@@ -1099,13 +1104,11 @@ class _CriboSourceMapRuntime(object):
             if index > 0:
                 if link == "cause":
                     write(
-                        "\nThe above exception was the direct cause of the following "
-                        "exception:\n\n"
+                        "\nThe above exception was the direct cause of the following exception:\n\n"
                     )
                 else:
                     write(
-                        "\nDuring handling of the above exception, another exception "
-                        "occurred:\n\n"
+                        "\nDuring handling of the above exception, another exception occurred:\n\n"
                     )
             # The installed hook receives an explicit traceback that may differ
             # from (or outlive) exc_value.__traceback__. Use that argument for
@@ -1359,7 +1362,6 @@ class _CriboSourceMapRuntime(object):
 
 _CriboSourceMapRuntime._bootstrap(
     "__CRIBO_SOURCEMAP_MODE__",
-    globals().get("__file__", "<stdin>"),
     "__CRIBO_SOURCEMAP_DIGEST__",
 )
 # Leave no trace in the bundle's namespace: user code must not see (or

@@ -183,7 +183,6 @@ chaining). Nothing else — no file I/O, no parsing, no decoding.
   snapshotting remapped-traceback output), at least two fixtures, README/CLI docs,
   and caveat documentation.
 
-
 ## Implementation Notes
 
 Decisions made (or refined) during implementation:
@@ -206,21 +205,21 @@ Decisions made (or refined) during implementation:
   consecutive frames, then `[Previous line repeated N more times]`), with a
   per-render line-text cache; a `RecursionError` traceback stays small and does
   not trigger thousands of file reads.
-- **`threading` and `traceback` are imported at bundle startup** (through a
-  shadow-proof importer that skips the script directory) so
-  `threading.excepthook` can be installed and exception formatting cannot be
-  degraded by a first-party module registering `sys.modules["traceback"]`;
-  these are the only non-trivial startup costs and are negligible in practice.
+- **The runtime imports its standard library dependencies at startup.**
+  It skips the script directory and reuses a cached module only when its
+  origin matches the filtered lookup. If the host already loaded a project
+  module under the same name, the runtime keeps a separate reference to the
+  standard library module and restores the host's entry in `sys.modules`.
   Map location checks, environment reads, file access, and decoding all remain
   deferred to the first exception.
 - **Snapshot integration:** fixtures under `crates/cribo/tests/fixtures/` whose
   name starts with `sourcemap_` are bundled with `--sourcemap=linked` and gain a
   `source_map@<fixture>.snap` snapshot: a normalized, path-free dump of every
-  mapping (`bundle:<line> `<statement>` -> <source basename>:<line>`). Remapped
+  mapping (``bundle:<line> `<statement>` -> <source basename>:<line>``). Remapped
   *traceback output* is asserted exactly (not snapshotted) in
   `crates/cribo/tests/test_source_maps.rs`, which also covers the activation
   matrix, thread/unraisable hooks, and the duress suite (RecursionError,
-  MemoryError under `RLIMIT_AS`, FD exhaustion under `RLIMIT_NOFILE`, and
+  MemoryError under `RLIMIT_AS` on Linux, FD exhaustion under `RLIMIT_NOFILE`, and
   happy-path laziness with an unreadable map).
 
 Known limitations (documented in the README as well):
@@ -231,13 +230,15 @@ Known limitations (documented in the README as well):
 - Under a hard out-of-memory condition where the interpreter cannot allocate at
   all, no pure-Python hook can run; the guarantee is non-interference (the
   default traceback still prints) rather than remapping.
-- Mappings are statement/line-level with column 0 by design; Python tracebacks
-  are line-oriented, so finer columns would add cost without changing the
-  rendered output.
-
+- Mappings identify the original line only. Remapped frames omit PEP 657
+  carets because rewriting names can shift columns. Unmapped frames keep
+  Python's position indicators.
 
 ## Review-Driven Refinements (PR #570)
 
+- **Concurrent linked and external builds** lock the output before truncating
+  it and hold the lock until the staged map replaces its predecessor. Readers
+  can still observe an update in progress, so the runtime checks the map digest.
 - **The runtime is a single class** (`_CriboSourceMapRuntime`); all collaborators
   (modules, previous hooks, state) live on the instance and the installed hooks
   are bound methods, so bundled user code rebinding any injected module-level

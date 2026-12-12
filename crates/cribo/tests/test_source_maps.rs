@@ -35,9 +35,18 @@ fn fixture_project() -> TempDir {
     ])
 }
 
+/// Isolate delivery-mode defaults from the environment of the test runner.
+fn cribo_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cribo"));
+    command
+        .env_remove("CRIBO_SOURCEMAP")
+        .env_remove("CRIBO_SOURCES_CONTENT");
+    command
+}
+
 /// Run the cribo binary with `args`, returning (status success, stdout, stderr).
 fn run_cribo(args: &[&str]) -> (bool, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_cribo"))
+    let output = cribo_command()
         .args(args)
         .output()
         .expect("run cribo binary");
@@ -655,7 +664,8 @@ fn runtime_survives_recursion_error() {
     );
 }
 
-#[cfg(unix)]
+/// Exercise a real address-space limit where the kernel enforces it.
+#[cfg(target_os = "linux")]
 #[test]
 fn runtime_survives_memory_pressure() {
     let dir = make_project(&[
@@ -668,7 +678,7 @@ fn runtime_survives_memory_pressure() {
         ),
         (
             "helper.py",
-            "def hoard():\n    blocks = []\n    try:\n        while True:\n            \
+            "def hoard():\n    blocks = []\n    try:\n        for _ in range(40):\n            \
              blocks.append(bytearray(16 * 1024 * 1024))\n    except MemoryError:\n        \
              blocks.clear()\n        raise MemoryError(\"exhausted\") from None\n",
         ),
@@ -686,6 +696,25 @@ fn runtime_survives_memory_pressure() {
         stderr.contains("helper.py\", line 8, in hoard"),
         "MemoryError under an address-space limit should still remap: {stderr}"
     );
+}
+
+/// macOS rejects the Linux address-space limit and Windows lacks resource.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn runtime_remaps_memory_error() {
+    let dir = make_project(&[
+        ("main.py", "from helper import boom\nboom()\n"),
+        (
+            "helper.py",
+            "def boom():\n    raise MemoryError('exhausted')\n",
+        ),
+    ]);
+    let bundle = bundle_crash_project(&dir, "--sourcemap=linked");
+    let (ok, _, stderr) = run_python(&bundle, &[]);
+    assert!(!ok);
+    assert!(stderr.contains("MemoryError: exhausted"), "{stderr}");
+    assert!(stderr.contains("helper.py\", line 2, in boom"), "{stderr}");
+    assert!(!stderr.contains("Error in sys.excepthook"), "{stderr}");
 }
 
 #[cfg(unix)]
@@ -793,7 +822,7 @@ fn cli_sourcemap_flag_overrides_config_file() {
 fn env_var_enables_sourcemap_generation() {
     let dir = fixture_project();
     let out = dir.path().join("bundle.py");
-    let output = Command::new(env!("CARGO_BIN_EXE_cribo"))
+    let output = cribo_command()
         .args([
             "--entry",
             &entry_arg(&dir),
@@ -822,7 +851,7 @@ fn env_var_enables_sourcemap_generation() {
 fn invalid_sourcemap_env_values_warn_and_are_ignored() {
     let dir = fixture_project();
     let out = dir.path().join("bundle.py");
-    let output = Command::new(env!("CARGO_BIN_EXE_cribo"))
+    let output = cribo_command()
         .args([
             "--entry",
             &entry_arg(&dir),
@@ -1534,6 +1563,58 @@ fn runtime_refuses_map_after_bundle_replacement() {
     assert_standard_traceback(&stderr);
 }
 
+/// A host can supply a module-level globals binding before the prologue runs.
+#[test]
+fn runtime_survives_prepopulated_globals() {
+    let dir = crash_project();
+    let bundle = bundle_crash_project(&dir, "--sourcemap=linked");
+    let driver = dir.path().join("driver.py");
+    fs::write(
+        &driver,
+        format!("import runpy\nrunpy.run_path({bundle:?}, init_globals={{'globals': None}})\n"),
+    )
+    .expect("write driver");
+    let (ok, _, stderr) = run_python(&driver, &[]);
+    assert!(!ok);
+    assert_remapped(&stderr);
+}
+
+/// A host's adjacent modules must survive while the runtime uses stdlib copies.
+#[test]
+fn runtime_ignores_cached_project_modules() {
+    let dir = crash_project();
+    let bundle = bundle_crash_project(&dir, "--sourcemap=linked");
+    for name in ["threading", "traceback", "hashlib"] {
+        fs::write(
+            dir.path().join(format!("{name}.py")),
+            "def _shutdown(): pass\n",
+        )
+        .expect("write shadow module");
+    }
+    let driver = dir.path().join("driver.py");
+    fs::write(
+        &driver,
+        format!(
+            r"import runpy, sys
+for name in ('threading', 'traceback', 'hashlib'):
+    sys.modules.pop(name, None)
+import threading, traceback, hashlib
+try:
+    runpy.run_path({bundle:?})
+finally:
+    assert sys.modules['threading'] is threading
+    assert sys.modules['traceback'] is traceback
+    assert sys.modules['hashlib'] is hashlib
+"
+        ),
+    )
+    .expect("write driver");
+    let (ok, _, stderr) = run_python(&driver, &[]);
+    assert!(!ok);
+    assert!(stderr.contains("ValueError: kaboom"), "{stderr}");
+    assert_remapped(&stderr);
+}
+
 #[test]
 fn runtime_survives_shadowed_threading_under_runpy() {
     // Under runpy, sys.path[0] is the DRIVER's directory; the bundle's own
@@ -1767,7 +1848,7 @@ fn linked_comment_encodes_non_utf8_names() {
     name.push(0xFF);
     name.extend_from_slice(b"dle.py");
     let out = dir.path().join(OsString::from_vec(name));
-    let output = Command::new(env!("CARGO_BIN_EXE_cribo"))
+    let output = cribo_command()
         .arg("--entry")
         .arg(dir.path().join("main.py"))
         .arg("--output")
@@ -2141,7 +2222,7 @@ fn digest_survives_entry_docstring_with_placeholder() {
 #[test]
 fn bare_output_filename_anchors_sources_to_current_directory() {
     let dir = fixture_project();
-    let output = Command::new(env!("CARGO_BIN_EXE_cribo"))
+    let output = cribo_command()
         .args([
             "--entry",
             "main.py",
@@ -2261,7 +2342,7 @@ fn renamed_function_frames_use_original_names() {
 }
 
 #[test]
-fn mapped_frames_keep_pep657_carets() {
+fn mapped_frames_omit_generated_pep657_carets() {
     if !python_at_least(11) {
         return;
     }
@@ -2277,8 +2358,8 @@ fn mapped_frames_keep_pep657_carets() {
         "the raising frame must remap: {stderr}"
     );
     assert!(
-        stderr.contains('^'),
-        "mapped frames must retain PEP 657 position indicators: {stderr}"
+        !stderr.contains(['^', '~']),
+        "mapped frames have no original column information: {stderr}"
     );
 }
 
@@ -2304,7 +2385,7 @@ fn non_utf8_source_paths_are_encoded_and_decoded() {
     .expect("write helper.py");
 
     let bundle = dir.path().join("bundle.py");
-    let output = Command::new(env!("CARGO_BIN_EXE_cribo"))
+    let output = cribo_command()
         .arg("--entry")
         .arg(source_dir.join("main.py"))
         .arg("--output")

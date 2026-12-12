@@ -7,7 +7,7 @@ input_file: crates/cribo/tests/fixtures/sourcemap_wrapper/main.py
 # https://github.com/ophidiarium/cribo
 
 import sys as _cribo_sys
-def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _list=list, _import=__import__, _isinstance=isinstance, _str=str, _bex=BaseException):
+def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getattr, _import=__import__, _isinstance=isinstance, _str=str, _bex=BaseException):
     """Import a stdlib module immune to script-directory shadowing.\n\n    The bundle's directory can reach `sys.path` several ways: as `sys.path[0]`\n    (direct execution), via `PYTHONPATH`, or not at all under `runpy` (where\n    `sys.path[0]` is the *driver's* directory) — so the bundle's own path is\n    passed in explicitly and every equivalent entry is removed. The complete\n    resolution/execution window holds the interpreter import lock; while the\n    resolved stdlib module executes, `sys.path` is temporarily the filtered\n    snapshot so its *transitive* imports cannot select adjacent project files.\n    Other imports block on the same lock and never observe that temporary path.\n    Lexical de-duplication works even before `os` is importable (`python -S`);\n    once `os` is available, entries are also compared by absolute path.\n    Non-string entries are kept untouched. (`sys`, `_imp`, and the frozen\n    importlib modules are builtins and cannot be shadowed.)\n    """
     imp_mod = _sys.modules.get("_imp")
     locked = False
@@ -15,10 +15,8 @@ def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _list=list, _im
         imp_mod.acquire_lock()
         locked = True
     try:
-        module = _sys.modules.get(name)
-        if module is not None:
-            return module
-        saved_path = _list(_sys.path)
+        cached = _sys.modules.get(name)
+        saved_path = _sys.path
         candidates = []
         if saved_path and _isinstance(saved_path[0], _str):
             candidates.append(saved_path[0])
@@ -64,6 +62,9 @@ def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _list=list, _im
             spec = frozen_bootstrap.BuiltinImporter.find_spec(name) or frozen_bootstrap.FrozenImporter.find_spec(name) or frozen_external.PathFinder.find_spec(name, filtered)
             if spec is None:
                 raise ImportError("cribo runtime could not resolve " + name)
+            cached_spec = _getattr(cached, "__spec__", None)
+            if spec.origin and _getattr(cached_spec, "origin", None) == spec.origin:
+                return cached
             module = frozen_bootstrap.module_from_spec(spec)
             _sys.modules[name] = module
             _sys.path = filtered
@@ -74,12 +75,18 @@ def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _list=list, _im
                 raise
             finally:
                 _sys.path = saved_path
+                if cached is not None:
+                    _sys.modules[name] = cached
             return module
         _sys.path = filtered
         try:
+            if cached is not None:
+                _sys.modules.pop(name, None)
             return _import(name)
         finally:
             _sys.path = saved_path
+            if cached is not None:
+                _sys.modules[name] = cached
     finally:
         if locked:
             imp_mod.release_lock()
@@ -162,9 +169,13 @@ class _CriboSourceMapRuntime(object):
         self._threading.excepthook = self.threading_hook
 
     @classmethod
-    def _bootstrap(cls, mode, bundle_file, expected_digest, *, _sm_import=_cribo_sm_import):
+    def _bootstrap(cls, mode, expected_digest, *, _sm_import=_cribo_sm_import):
         """Import dependencies safely, construct, and install — fail-open.\n\n        Any failure (however exotic the host environment) leaves the program\n        running without remapping instead of aborting it at startup.\n        """
         try:
+            try:
+                bundle_file = __file__
+            except NameError:
+                bundle_file = "<stdin>"
             script = None if bundle_file == "<stdin>" else bundle_file
             runtime = cls(mode, bundle_file, expected_digest, _sm_import("os", script), _sm_import("binascii", script), _sm_import("threading", script), _sm_import("traceback", script), _sm_import("hashlib", script))
             runtime.install()
@@ -642,7 +653,7 @@ class _CriboSourceMapRuntime(object):
         return limit if _isinstance(limit, _int) else None
 
     def _write_frames(self, traceback_obj, maps_by_file, write, limit, summaries, *, _bex=BaseException, _len=len):
-        """Write remapped frame lines, collapsing repeated frames like CPython.\n\n        `maps_by_file` holds one (table, sources, names, map_dir) tuple per known\n        bundle file, so a traceback crossing several stacked cribo bundles\n        remaps every frame. Standard summaries supply PEP 657 position\n        indicators; mapped frames replace their location/source line while\n        retaining those diagnostic lines. Consecutive identical frames\n        (recursion) print at most 3 times followed by a \"[Previous line repeated\n        N more times]\" marker. A positive `limit` keeps only the last `limit`\n        frames, matching the interpreter's `sys.tracebacklimit` handling.\n        """
+        """Write remapped frame lines, collapsing repeated frames like CPython.\n\n        `maps_by_file` holds one (table, sources, names, map_dir) tuple per known\n        bundle file, so a traceback crossing several stacked cribo bundles\n        remaps every frame. Only unmapped frames keep PEP 657 indicators:\n        generated columns cannot be translated by line-only mappings.\n        Consecutive identical frames\n        (recursion) print at most 3 times followed by a \"[Previous line repeated\n        N more times]\" marker. A positive `limit` keeps only the last `limit`\n        frames, matching the interpreter's `sys.tracebacklimit` handling.\n        """
         index = 0
         if limit is not None:
             total = 0
@@ -669,8 +680,8 @@ class _CriboSourceMapRuntime(object):
                 return None
 
         def emit(entry, frame_index, mapped_frame):
-            rendered_lines = summary_lines(frame_index)
-            if not mapped_frame and rendered_lines:
+            rendered_lines = None if mapped_frame else summary_lines(frame_index)
+            if rendered_lines:
                 for line in rendered_lines:
                     write(line)
                 return
@@ -684,9 +695,6 @@ class _CriboSourceMapRuntime(object):
             source_line = cache[key]
             if source_line:
                 write("    %s\n" % source_line)
-                if mapped_frame and rendered_lines and _len(rendered_lines) > 2:
-                    for line in rendered_lines[2:]:
-                        write(line)
         while traceback_obj is not None:
             frame = traceback_obj.tb_frame
             filename = frame.f_code.co_filename
@@ -920,7 +928,7 @@ class _CriboSourceMapRuntime(object):
             self._notify_custom_hook(self._prev_unraisablehook, self._default_unraisablehook, lambda hook: hook(unraisable), "_prev_unraisablehook", "_default_unraisablehook")
             return
         self._prev_unraisablehook(unraisable)
-_CriboSourceMapRuntime._bootstrap("linked", globals().get("__file__", "<stdin>"), "<SOURCE_MAP_DIGEST>")
+_CriboSourceMapRuntime._bootstrap("linked", "40c3aef683c153b747de06d2ad2d5b88bf1586d97009461a44dc55b6aa3afc93")
 del _cribo_sys, _cribo_sm_import, _CriboSmStream, _CriboSourceMapRuntime
 import sys as _sys
 import importlib as _importlib

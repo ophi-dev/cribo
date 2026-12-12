@@ -160,6 +160,24 @@ fn stage_map_file(map_path: &Path, map_json: &str) -> std::io::Result<PathBuf> {
     }
 }
 
+/// Write a bundle under an exclusive lock and keep it locked until map publication.
+/// Opening with truncation would destroy the previous writer's output before
+/// acquiring the lock. The bundle stays at the same inode across rebuilds.
+fn write_locked_bundle(path: &Path, code: &str) -> std::io::Result<fs::File> {
+    use std::io::Write as _;
+
+    let mut file = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock()?;
+    file.set_len(0)?;
+    file.write_all(code.as_bytes())?;
+    file.flush()?;
+    Ok(file)
+}
+
 /// Type alias for module processing queue
 type ModuleQueue = Vec<(ModuleId, PathBuf)>;
 /// Type alias for processed modules set
@@ -861,38 +879,22 @@ impl BundleOrchestrator {
             self.write_requirements_file(&sorted_module_ids, &resolver, &graph, output_path)?;
         }
 
-        // Publish the bundle and map as close to atomically as possible: the
-        // map content is staged to a temp file *before* the bundle is written
-        // (a staging failure aborts with the old pair intact) and renamed over
-        // the final map path *after* (rename is atomic and replaces a stale
-        // map even when the file itself is read-only). The only remaining
-        // mismatch window is a rename failure, which requires directory-level
-        // problems that would have failed the bundle write too.
-        let staged_map = if let Some((map_path, map_json)) = pending_map {
+        // Stage first so a staging failure leaves both previous outputs intact.
+        // Serialize the two publication steps for concurrent mapped builds.
+        if let Some((map_path, map_json)) = pending_map {
             let tmp_path = stage_map_file(&map_path, map_json).with_context(|| {
                 format!(
                     "Failed to stage source map file next to: {}",
                     map_path.display()
                 )
             })?;
-            Some((tmp_path, map_path))
-        } else {
-            None
-        };
-
-        // Write output file
-        let bundle_write = fs::write(output_path, bundled_code)
-            .with_context(|| format!("Failed to write output file: {}", output_path.display()));
-        if let Err(err) = bundle_write {
-            if let Some((tmp_path, _)) = staged_map {
-                let _ = fs::remove_file(tmp_path);
-            }
-            return Err(err);
-        }
-
-        info!("Bundle written to: {}", output_path.display());
-
-        if let Some((tmp_path, map_path)) = staged_map {
+            let _locked_bundle = write_locked_bundle(output_path, &bundled_code)
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(&tmp_path);
+                })
+                .with_context(|| {
+                    format!("Failed to write output file: {}", output_path.display())
+                })?;
             // std's rename replaces an existing destination on every platform
             // (MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows). The one
             // residual case is a read-only destination on Windows, so fall
@@ -907,7 +909,12 @@ impl BundleOrchestrator {
                 });
             }
             info!("Source map written to: {}", map_path.display());
+        } else {
+            fs::write(output_path, bundled_code).with_context(|| {
+                format!("Failed to write output file: {}", output_path.display())
+            })?;
         }
+        info!("Bundle written to: {}", output_path.display());
 
         Ok(())
     }
@@ -2326,7 +2333,7 @@ impl BundleOrchestrator {
         let source_map = self
             .config
             .sourcemap
-            .map(|_| self.extract_source_map(&code, &bundled_ast, params))
+            .map(|_| self.extract_source_map(&code, &bundled_ast, params, &static_bundler))
             .transpose()?;
 
         Ok(EmittedBundle { code, source_map })
@@ -2338,13 +2345,24 @@ impl BundleOrchestrator {
         code: &str,
         bundled_ast: &ModModule,
         params: &StaticBundleParams<'_>,
+        bundler: &Bundler<'_>,
     ) -> Result<String> {
         let parsed_modules = params
             .parsed_modules
             .context("source map generation requires parsed module data")?;
 
-        // Module ordinals were assigned by the bundler's AST indexing pass in
-        // the order of `parsed_modules`; register provenance in the same order.
+        // Node indices encode ordinals rather than module IDs. Verify the
+        // complete registration order against the indexed ASTs before use.
+        let indexed = bundler
+            .module_asts
+            .as_ref()
+            .context("source map generation requires indexed modules")?;
+        anyhow::ensure!(
+            indexed
+                .keys()
+                .eq(parsed_modules.iter().map(|module| &module.0)),
+            "source map module order differs from AST indexing order"
+        );
         let mut provenance = ProvenanceResolver::default();
         for (module_id, _imports, _ast, source) in parsed_modules {
             let path = params
@@ -2615,6 +2633,25 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// A competing writer cannot acquire the bundle until the publisher drops its handle.
+    #[test]
+    fn bundle_lock_spans_map_publication() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("bundle.py");
+        fs::write(&path, "previous contents")?;
+        let publisher = write_locked_bundle(&path, "new")?;
+        let competitor = fs::File::options().write(true).open(&path)?;
+        assert!(matches!(
+            competitor.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(publisher);
+        competitor.try_lock()?;
+        drop(competitor);
+        assert_eq!(fs::read_to_string(path)?, "new");
+        Ok(())
+    }
 
     /// End-to-end source map extraction: bundle a three-module project (inlined
     /// module, wrapper module with side effects, entry) with an inline map and
