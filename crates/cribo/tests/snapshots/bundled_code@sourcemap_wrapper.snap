@@ -7,7 +7,7 @@ input_file: crates/cribo/tests/fixtures/sourcemap_wrapper/main.py
 # https://github.com/ophidiarium/cribo
 
 import sys as _cribo_sys
-def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getattr, _import=__import__, _isinstance=isinstance, _str=str, _bex=BaseException):
+def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getattr, _set=set, _import=__import__, _isinstance=isinstance, _str=str, _bex=BaseException):
     """Import a stdlib module immune to script-directory shadowing.\n\n    The bundle's directory can reach `sys.path` several ways: as `sys.path[0]`\n    (direct execution), via `PYTHONPATH`, or not at all under `runpy` (where\n    `sys.path[0]` is the *driver's* directory) — so the bundle's own path is\n    passed in explicitly and every equivalent entry is removed.\n    A temporary finder filters top-level imports only on this thread. Normal\n    Python imports retain their per-module locks, and neither sys.path nor\n    the global import lock needs to be held across module execution.\n    """
     saved_path = _sys.path
     os_mod = _sys.modules.get("os")
@@ -71,15 +71,40 @@ def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getatt
             cached_spec = _getattr(cached, "__spec__", None)
             if spec.origin and _getattr(cached_spec, "origin", None) == spec.origin:
                 return cached
+        modules = _sys.modules.copy()
+        shadows = {name} if cached is not None else _set()
+        stdlib = _getattr(_sys, "stdlib_module_names", None)
+        if os_mod is not None:
+            for key, module in modules.items():
+                if "." in key or stdlib is not None and key not in stdlib:
+                    continue
+                spec = _getattr(module, "__spec__", None)
+                origin = _getattr(spec, "origin", None)
+                if not origin or origin in ("built-in", "frozen"):
+                    continue
+                parent = os_mod.path.dirname(origin)
+                if _getattr(spec, "submodule_search_locations", None) is not None:
+                    parent = os_mod.path.dirname(parent)
+                if os_mod.path.normcase(os_mod.path.abspath(parent)) not in resolved:
+                    continue
+                alternative = external.PathFinder.find_spec(key, filtered)
+                if alternative is not None and alternative.origin != origin:
+                    shadows.add(key)
+        displaced = {}
         finders = _sys.meta_path
         finders.insert(0, finder)
         try:
-            if cached is not None:
-                _sys.modules.pop(name)
+            if shadows:
+                for key, module in modules.items():
+                    if key.partition(".")[0] in shadows and _sys.modules.get(key) is module:
+                        displaced[key] = _sys.modules.pop(key)
             return _import(name)
         finally:
-            if cached is not None:
-                _sys.modules[name] = cached
+            if displaced:
+                for key in _sys.modules.copy():
+                    if key.partition(".")[0] in shadows and key not in modules:
+                        _sys.modules.pop(key, None)
+                _sys.modules.update(displaced)
             finders.remove(finder)
 class _CriboSmStream(object):
     """Byte-at-a-time reader over an iterator of byte chunks.\n\n    Keyword-only defaults snapshot the builtins at definition time (before any\n    bundled user code runs), so later shadowing of e.g. `len` cannot break the\n    reader — the same idiom cribo's generated module proxies use.\n    """
@@ -197,20 +222,8 @@ class _CriboSourceMapRuntime(object):
             return sibling, self._os.path.dirname(sibling), True
         return None
 
-    def _file_chunks(self, path, *, _open=open):
-        """Yield fixed-size chunks of a file (constant memory)."""
-        handle = _open(path, "rb")
-        try:
-            while True:
-                chunk = handle.read(self._CHUNK)
-                if not chunk:
-                    break
-                yield chunk
-        finally:
-            handle.close()
-
     def _handle_chunks(self, handle):
-        """Yield fixed-size chunks from an already-open handle, from offset 0.\n\n        Keeping one open handle across the verify/decode passes pins the inode:\n        a concurrent build renaming a new map into place cannot swap the bytes\n        between passes.\n        """
+        """Yield fixed-size chunks of the open map from offset zero."""
         handle.seek(0)
         while True:
             chunk = handle.read(self._CHUNK)
@@ -246,18 +259,26 @@ class _CriboSourceMapRuntime(object):
             return -1
         return found + base64_at + 7
 
-    def _map_matches_digest(self, chunks_factory, *, _bex=BaseException):
-        """Verify map bytes when this build carries an expected digest.\n\n        The SHA-256 of this build's map is baked into the executing code at\n        build time, so it is immune to any on-disk replacement of the bundle —\n        no interleaving of concurrent builds, manual file shuffling, or\n        redeploy-while-running can pair these code objects with another\n        build's mappings. Hashing streams the same chunk source later used for\n        decoding. When an expected digest exists, verification errors fail\n        closed: bytes that were not successfully authenticated are never used.\n        """
-        expected = self._expected_digest
-        if expected is None:
-            return True
+    def _read_map_part(self, chunks, verify, read, *, _bex=BaseException):
+        """Authenticate the exact bytes fed to one decoder pass.\n\n        A concurrent writer may change the contents of an open inline bundle\n        between seeks. Hash every pass as it is consumed and finish hashing\n        the tail even when the decoder finds all requested lines early.\n        """
+        if not verify or self._expected_digest is None:
+            return read(chunks)
         try:
             hasher = self._hashlib.sha256()
-            for chunk in chunks_factory():
-                hasher.update(chunk)
-            return hasher.hexdigest() == expected
         except _bex:
-            return False
+            return None
+
+        def hashing_chunks():
+            for chunk in chunks:
+                hasher.update(chunk)
+                yield chunk
+        stream = hashing_chunks()
+        result = read(stream)
+        for _ in stream:
+            pass
+        if hasher.hexdigest() != self._expected_digest:
+            return None
+        return result
 
     def _inline_chunks(self, handle, *, _len=len):
         """Yield decoded chunks of an inline (base64 data URL) source map.\n\n        Reads from an already-open bundle handle so all passes see one inode.\n        """
@@ -417,17 +438,26 @@ class _CriboSourceMapRuntime(object):
             vlq_value = 0
             vlq_shift = 0
 
-    def _scan(self, chunks_factory, needed, max_needed, *, _set=set, _error=ValueError):
+    def _scan(self, chunks_factory, needed, max_needed, *, verify=False, _set=set):
         """Streaming scan; return (sources dict, names dict, line table).\n\n        Pass 1 decodes only `mappings` (skipping the sources array entirely);\n        later passes collect only the source paths and symbol names referenced\n        by decoded lines. Memory therefore scales with the traceback's needed\n        frames, not with the bundle's full source/name tables.\n        `chunks_factory` produces a fresh chunk iterator per pass.\n        """
-        table = self._scan_mappings(self._stream_cls(chunks_factory()), needed, max_needed)
+
+        def scan_part(scan, *args):
+            return self._read_map_part(chunks_factory(), verify, lambda chunks: scan(self._stream_cls(chunks), *args))
+        table = scan_part(self._scan_mappings, needed, max_needed)
+        if table is None:
+            return None
         wanted_sources = _set(src_idx for src_idx, _line, _name_idx in table.values())
         wanted_names = _set(name_idx for _src_idx, _line, name_idx in table.values() if name_idx is not None)
         sources = {}
         names = {}
         if wanted_sources:
-            sources = self._scan_string_array(self._stream_cls(chunks_factory()), "sources", wanted_sources)
+            sources = scan_part(self._scan_string_array, "sources", wanted_sources)
+            if sources is None:
+                return None
         if wanted_names:
-            names = self._scan_string_array(self._stream_cls(chunks_factory()), "names", wanted_names)
+            names = scan_part(self._scan_string_array, "names", wanted_names)
+            if names is None:
+                return None
         return sources, names, table
 
     def _scan_mappings(self, stream, needed, max_needed, *, _error=ValueError):
@@ -494,7 +524,7 @@ class _CriboSourceMapRuntime(object):
             byte = self._skip_ws(stream, stream.read_byte())
 
     def _load(self, needed_lines, *, _open=open, _set=set, _max=max):
-        """Load (table, sources, names, map_dir) for bundle line numbers.\n\n        Returns None when the runtime is inactive for the current mode. The\n        returned table is keyed by 1-based bundle lines mapping to\n        (source_index, 1-based original line, optional name_index). The map is\n        opened exactly once: digest verification and all decode passes read\n        from the same pinned handle, so the verified bytes are the decoded\n        bytes even if a concurrent build renames a new map into place.\n        """
+        """Load (table, sources, names, map_dir) for bundle line numbers.\n\n        Returns None when the runtime is inactive for the current mode. The\n        returned table is keyed by 1-based bundle lines mapping to\n        (source_index, 1-based original line, optional name_index). The map is\n        opened once and each decode pass checks its own input digest.\n        """
         location = self._map_location()
         if location is None:
             return None
@@ -511,9 +541,10 @@ class _CriboSourceMapRuntime(object):
 
                 def chunks_factory():
                     return self._handle_chunks(handle)
-            if verify and not self._map_matches_digest(chunks_factory):
+            parsed = self._scan(chunks_factory, needed0, max_needed, verify=verify)
+            if parsed is None:
                 return None
-            sources, names, table0 = self._scan(chunks_factory, needed0, max_needed)
+            sources, names, table0 = parsed
         finally:
             handle.close()
         table = {}
@@ -538,9 +569,9 @@ class _CriboSourceMapRuntime(object):
 
                 def fallback_chunks():
                     return self._handle_chunks(handle)
-            if verify and not self._map_matches_digest(fallback_chunks):
+            raw = self._read_map_part(fallback_chunks(), verify, b"".join)
+            if raw is None:
                 return None
-            raw = b"".join(fallback_chunks())
         finally:
             handle.close()
         data = json.loads(raw.decode("utf-8"))

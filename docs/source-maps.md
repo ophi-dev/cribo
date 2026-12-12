@@ -210,6 +210,7 @@ Decisions made (or refined) during implementation:
   origin matches the filtered lookup. If the host already loaded a project
   module under the same name, the runtime keeps a separate reference to the
   standard library module and restores the host's entry in `sys.modules`.
+  This also covers project modules that shadow dependencies of those imports.
   Map location checks, environment reads, file access, and decoding all remain
   deferred to the first exception.
 - **Snapshot integration:** fixtures under `crates/cribo/tests/fixtures/` whose
@@ -238,7 +239,10 @@ Known limitations (documented in the README as well):
 
 - **Concurrent linked and external builds** lock the output before truncating
   it and hold the lock until the staged map replaces its predecessor. Readers
-  can still observe an update in progress, so the runtime checks the map digest.
+  can still observe an update in progress. Each decoding pass checks the
+  digest of the bytes it actually read, including for inline bundles that
+  can change in place. The decoder stops interpreting mappings once it has
+  the requested frames and finishes hashing the remaining chunks.
 - **The runtime is a single class** (`_CriboSourceMapRuntime`); all collaborators
   (modules, previous hooks, state) live on the instance and the installed hooks
   are bound methods, so bundled user code rebinding any injected module-level

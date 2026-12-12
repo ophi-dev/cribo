@@ -322,6 +322,46 @@ def test_percent_decode_restores_non_utf8_unix_paths(rt):
     assert os.fsencode(decoded) == b"odd\xff/name.py"
 
 
+def test_cached_transitive_dependency_is_restored(rt):
+    with tempfile.TemporaryDirectory() as directory:
+        shadow = os.path.join(directory, "re.py")
+        with open(shadow, "w", encoding="utf-8") as handle:
+            handle.write("PROJECT_MODULE = True\n")
+        spec = importlib.util.spec_from_file_location("re", shadow)
+        project_re = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(project_re)
+        modules = sys.modules.copy()
+        try:
+            sys.modules["re"] = project_re
+            sys.modules.pop("traceback", None)
+            sys.modules.pop("textwrap", None)
+            traceback = rt._import("traceback", os.path.join(directory, "bundle.py"))
+            assert traceback.format_exception_only(ValueError, ValueError("boom"))
+            assert sys.modules["re"] is project_re
+        finally:
+            sys.modules.update(modules)
+
+
+def test_inline_rewrite_between_passes_never_uses_unverified_bytes(rt):
+    import hashlib
+
+    original = b'{"sources":["original.py"],"mappings":"AAAA"}'
+    replacement = b'{"sources":["other.py"],"mappings":"AACA"}'
+    previous = rt._inline_chunks, rt._map_location, rt._expected_digest
+    try:
+        rt._map_location = lambda: (None, ".", True)
+        rt._expected_digest = hashlib.sha256(original).hexdigest()
+        for load in (rt._load, rt._load_json_fallback):
+            reads = iter([original, replacement, replacement, replacement])
+            rt._inline_chunks = lambda handle: iter([next(reads)])
+            result = load({1}, _open=lambda *args: open(os.devnull, "rb"))
+            if result is not None:
+                table, sources, _, _ = result
+                assert sources == {0: "original.py"} and table[1][1] == 1, result
+    finally:
+        rt._inline_chunks, rt._map_location, rt._expected_digest = previous
+
+
 def test_stdlib_can_be_first_on_embedded_path(rt):
     original = sys.path
     try:

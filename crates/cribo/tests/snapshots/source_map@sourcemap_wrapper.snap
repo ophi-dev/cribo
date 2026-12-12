@@ -2,11 +2,11 @@
 source: crates/cribo/tests/test_bundling_snapshots.rs
 input_file: crates/cribo/tests/fixtures/sourcemap_wrapper/main.py
 ---
-bundle:1053 `print("effects module loading")` -> effects.py:1
-bundle:1054 `COUNTER = 1` -> effects.py:3
-bundle:1057 `def boost(value):` -> effects.py:6
-bundle:1058 `boosted = value * 2 + COUNTER` -> effects.py:7
-bundle:1059 `return boosted` -> effects.py:8
-bundle:1070 `effects = _cribo_init___cribo_503b17_effects(effects)` -> main.py:1
-bundle:1071 `print("counter:", effects.COUNTER)` -> main.py:3
-bundle:1072 `print("boosted:", effects.boost(10))` -> main.py:4
+bundle:1084 `print("effects module loading")` -> effects.py:1
+bundle:1085 `COUNTER = 1` -> effects.py:3
+bundle:1088 `def boost(value):` -> effects.py:6
+bundle:1089 `boosted = value * 2 + COUNTER` -> effects.py:7
+bundle:1090 `return boosted` -> effects.py:8
+bundle:1101 `effects = _cribo_init___cribo_503b17_effects(effects)` -> main.py:1
+bundle:1102 `print("counter:", effects.COUNTER)` -> main.py:3
+bundle:1103 `print("boosted:", effects.boost(10))` -> main.py:4
