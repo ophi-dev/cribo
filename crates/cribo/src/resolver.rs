@@ -6246,7 +6246,7 @@ mod tests {
 
         // Verify search path order
         let search_dirs = resolver.get_search_directories();
-        assert!(!search_dirs.is_empty());
+        assert_ne!(search_dirs.len(), 0);
         // First dir should be the entry dir
         assert_eq!(search_dirs[0], entry_dir.canonicalize()?);
 
@@ -6477,7 +6477,7 @@ Import-Name: injected_module
 
         assert_eq!(distribution.name, "real-name");
         assert_eq!(distribution.requires_python, None);
-        assert!(distribution.requires_dist.is_empty());
+        assert_eq!(distribution.requires_dist.len(), 0);
         assert!(distribution.owns_import("real_module"));
         assert!(!distribution.owns_import("injected_module"));
     }
@@ -8267,7 +8267,7 @@ def read(name):
 ";
         let parsed = ruff_python_parser::parse_module(source).expect("test module should parse");
         let usage = queried_distribution_requirements(parsed.syntax());
-        assert!(usage.requirements.is_empty());
+        assert_eq!(usage.requirements.len(), 0);
         assert!(usage.enumerates_distributions);
     }
 

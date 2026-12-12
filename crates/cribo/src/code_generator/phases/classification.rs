@@ -149,8 +149,8 @@ mod tests {
             modules_with_explicit_all: FxIndexSet::default(),
         };
 
-        assert!(result.inlinable_modules.is_empty());
-        assert!(result.wrapper_modules.is_empty());
+        assert_eq!(result.inlinable_modules.len(), 0);
+        assert_eq!(result.wrapper_modules.len(), 0);
         assert!(result.module_exports_map.is_empty());
         assert!(result.modules_with_explicit_all.is_empty());
     }

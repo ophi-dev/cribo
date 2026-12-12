@@ -720,7 +720,7 @@ mod tests {
             member_to_group: FxIndexMap::default(),
         };
 
-        assert!(ctx.cycle_groups.is_empty());
+        assert_eq!(ctx.cycle_groups.len(), 0);
         assert!(ctx.member_to_group.is_empty());
     }
 }

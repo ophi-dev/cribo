@@ -47,25 +47,22 @@ impl WrapperHandler {
             let mut absolute_import = import_from.clone();
             if import_from.level > 0 {
                 // If module_name is empty, this is a critical error
-                if module_name.is_empty() {
-                    panic!(
-                        "Relative import 'from {} import {:?}' in module '{}' resolved to empty \
+                assert!(
+                    !module_name.is_empty(),
+                    "Relative import 'from {} import {:?}' in module '{}' resolved to empty \
                          module name. This is a bug - relative imports must resolve to a valid \
                          module.",
-                        ".".repeat(import_from.level as usize),
-                        import_from
-                            .names
-                            .iter()
-                            .map(|a| a.name.as_str())
-                            .collect::<Vec<_>>(),
-                        context.current_module_name
-                    );
-                } else {
-                    // Convert relative import to absolute
-                    absolute_import.level = 0;
-                    absolute_import.module =
-                        Some(Identifier::new(module_name, TextRange::default()));
-                }
+                    ".".repeat(import_from.level as usize),
+                    import_from
+                        .names
+                        .iter()
+                        .map(|a| a.name.as_str())
+                        .collect::<Vec<_>>(),
+                    context.current_module_name
+                );
+                // Convert relative import to absolute
+                absolute_import.level = 0;
+                absolute_import.module = Some(Identifier::new(module_name, TextRange::default()));
             }
             Self::rewrite_from_import_for_wrapper_module_with_context(
                 context,

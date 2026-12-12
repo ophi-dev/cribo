@@ -97,7 +97,7 @@ mod tests {
 
         let stmts = generate_future_import_statements(&result);
 
-        assert!(stmts.is_empty());
+        assert_eq!(stmts.len(), 0);
     }
 
     #[test]
