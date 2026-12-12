@@ -2696,3 +2696,30 @@ one['fail']()
     assert!(stderr.contains("main.py\", line 2, in fail"), "{stderr}");
     assert!(stderr.contains("raise ValueError('first')"), "{stderr}");
 }
+
+/// Installed hooks must not keep objects from a discarded runpy namespace alive.
+#[test]
+fn runtime_releases_discarded_globals() {
+    let dir = make_project(&[(
+        "main.py",
+        "class Payload:\n    pass\n\npayload = Payload()\n",
+    )]);
+    let bundle = bundle_crash_project(&dir, "--sourcemap=linked");
+    let driver = dir.path().join("driver.py");
+    fs::write(
+        &driver,
+        format!(
+            r"import gc, runpy, sys, weakref
+namespace = runpy.run_path({bundle:?})
+assert sys.excepthook is not sys.__excepthook__
+ref = weakref.ref(namespace['payload'])
+del namespace
+gc.collect()
+assert ref() is None
+"
+        ),
+    )
+    .expect("write host");
+    let (ok, _, stderr) = run_python(&driver, &[]);
+    assert!(ok, "{stderr}");
+}

@@ -113,27 +113,6 @@ def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getatt
             return module
         namespace["__import__"] = private_import
         return load(name)
-
-    def needs_private_import():
-        if os_mod is None:
-            return False
-        stdlib = _getattr(_sys, "stdlib_module_names", None)
-        for key, module in _sys.modules.copy().items():
-            if "." in key or stdlib is not None and key not in stdlib:
-                continue
-            spec = _getattr(module, "__spec__", None)
-            origin = _getattr(spec, "origin", None)
-            if not _isinstance(origin, _str) or origin in ("built-in", "frozen"):
-                continue
-            parent = os_mod.path.dirname(origin)
-            if _getattr(spec, "submodule_search_locations", None) is not None:
-                parent = os_mod.path.dirname(parent)
-            if os_mod.path.normcase(os_mod.path.abspath(parent)) not in resolved:
-                continue
-            alternative = external.PathFinder.find_spec(key, filtered)
-            if alternative is not None and alternative.origin != origin:
-                return True
-        return False
     with bootstrap._ModuleLockManager(name):
         cached = _sys.modules.get(name)
         if cached is not None:
@@ -145,7 +124,7 @@ def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getatt
         application = external.PathFinder.find_spec(name, saved_path)
         if application is not None and application.origin != resolve(name, filtered).origin:
             return load_private()
-        if name != "threading" and needs_private_import():
+        if name in ("traceback", "hashlib", "json"):
             return load_private()
         finders = _sys.meta_path
         finders.insert(0, finder)
@@ -261,13 +240,37 @@ class _CriboSourceMapRuntime(object):
                 setattr(owner, attr, hook)
 
     @classmethod
-    def _bootstrap(cls, mode, expected_digest, *, _sm_import=_cribo_sm_import):
+    def _isolate(cls, importer, stream, sys_mod):
+        """Detach installed functions from the application's globals.\n\n        Reuse the compiled code, closures and defaults. The only default\n        pointing to a prologue function is the import helper itself.\n        """
+        function = type(importer)
+        namespace = {"__builtins__": sys_mod.modules["builtins"], "__name__": cls.__module__}
+
+        def detach(original):
+            isolated = function(original.__code__, namespace, original.__name__, original.__defaults__, original.__closure__)
+            defaults = original.__kwdefaults__
+            if defaults:
+                isolated.__kwdefaults__ = defaults.copy()
+                if "_sm_import" in defaults:
+                    isolated.__kwdefaults__["_sm_import"] = private_import
+            return isolated
+        private_import = detach(importer)
+        for owner in (cls, stream):
+            for key, value in list(vars(owner).items()):
+                if isinstance(value, classmethod):
+                    setattr(owner, key, classmethod(detach(value.__func__)))
+                elif isinstance(value, function):
+                    setattr(owner, key, detach(value))
+        return private_import
+
+    @classmethod
+    def _bootstrap(cls, mode, expected_digest, *, _sm_import=_cribo_sm_import, _stream=_CriboSmStream, _sys=_cribo_sys):
         """Import dependencies safely, construct, and install — fail-open.\n\n        Any failure (however exotic the host environment) leaves the program\n        running without remapping instead of aborting it at startup.\n        """
         try:
             try:
                 bundle_file = __file__
             except NameError:
                 bundle_file = "<stdin>"
+            _sm_import = cls._isolate(_sm_import, _stream, _sys)
             script = None if bundle_file == "<stdin>" else bundle_file
             runtime = cls(mode, bundle_file, expected_digest, _sm_import("os", script), _sm_import("binascii", script), _sm_import("threading", script), _sm_import("traceback", script), _sm_import("hashlib", script))
             runtime.install(runtime._sys._getframe(1))

@@ -167,28 +167,6 @@ def _cribo_sm_import(
         namespace["__import__"] = private_import
         return load(name)
 
-    def needs_private_import():
-        # Python consults its cache before finders, even for transitive imports.
-        if os_mod is None:
-            return False
-        stdlib = _getattr(_sys, "stdlib_module_names", None)
-        for key, module in _sys.modules.copy().items():
-            if "." in key or (stdlib is not None and key not in stdlib):
-                continue
-            spec = _getattr(module, "__spec__", None)
-            origin = _getattr(spec, "origin", None)
-            if not _isinstance(origin, _str) or origin in ("built-in", "frozen"):
-                continue
-            parent = os_mod.path.dirname(origin)
-            if _getattr(spec, "submodule_search_locations", None) is not None:
-                parent = os_mod.path.dirname(parent)
-            if os_mod.path.normcase(os_mod.path.abspath(parent)) not in resolved:
-                continue
-            alternative = external.PathFinder.find_spec(key, filtered)
-            if alternative is not None and alternative.origin != origin:
-                return True
-        return False
-
     # Serialize the cache check with other imports of this particular module.
     # Never wait for a dependency while holding the interpreter import lock.
     with bootstrap._ModuleLockManager(name):
@@ -207,7 +185,10 @@ def _cribo_sm_import(
             and application.origin != resolve(name, filtered).origin
         ):
             return load_private()
-        if name != "threading" and needs_private_import():
+        # A formatter may transitively import a project-shadowed name that
+        # is still absent from the application cache. Keep that whole graph
+        # private, including dependencies first imported during rendering.
+        if name in ("traceback", "hashlib", "json"):
             return load_private()
         finders = _sys.meta_path
         finders.insert(0, finder)
@@ -403,7 +384,52 @@ class _CriboSourceMapRuntime(object):
                 setattr(owner, attr, hook)
 
     @classmethod
-    def _bootstrap(cls, mode, expected_digest, *, _sm_import=_cribo_sm_import):
+    def _isolate(cls, importer, stream, sys_mod):
+        """Detach installed functions from the application's globals.
+
+        Reuse the compiled code, closures and defaults. The only default
+        pointing to a prologue function is the import helper itself.
+        """
+        function = type(importer)
+        namespace = {
+            "__builtins__": sys_mod.modules["builtins"],
+            "__name__": cls.__module__,
+        }
+
+        def detach(original):
+            isolated = function(
+                original.__code__,
+                namespace,
+                original.__name__,
+                original.__defaults__,
+                original.__closure__,
+            )
+            defaults = original.__kwdefaults__
+            if defaults:
+                isolated.__kwdefaults__ = defaults.copy()
+                if "_sm_import" in defaults:
+                    isolated.__kwdefaults__["_sm_import"] = private_import
+            return isolated
+
+        private_import = detach(importer)
+        for owner in (cls, stream):
+            for key, value in list(vars(owner).items()):
+                if isinstance(value, classmethod):
+                    setattr(owner, key, classmethod(detach(value.__func__)))
+                elif isinstance(value, function):
+                    setattr(owner, key, detach(value))
+        return private_import
+
+    @classmethod
+    def _bootstrap(
+        cls,
+        mode,
+        expected_digest,
+        *,
+        _sm_import=_cribo_sm_import,
+        _stream=_CriboSmStream,
+        _sys=_cribo_sys,
+    ):
         """Import dependencies safely, construct, and install — fail-open.
 
         Any failure (however exotic the host environment) leaves the program
@@ -414,6 +440,7 @@ class _CriboSourceMapRuntime(object):
                 bundle_file = __file__
             except NameError:
                 bundle_file = "<stdin>"
+            _sm_import = cls._isolate(_sm_import, _stream, _sys)
             script = None if bundle_file == "<stdin>" else bundle_file
             runtime = cls(
                 mode,

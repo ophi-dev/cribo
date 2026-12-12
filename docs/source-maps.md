@@ -245,7 +245,9 @@ Known limitations (documented in the README as well):
   The publisher stages both files and keeps a hard link to an existing bundle
   until the map rename succeeds. A failed rename restores the old inode or
   removes the new bundle on a first build. Replacing an existing bundle
-  requires a filesystem that supports hard links. Unix uses a directory lock.
+  requires a filesystem that supports hard links. On Unix a new mapped
+  bundle starts with owner-only permissions. Rebuilds preserve its mode.
+  Unix uses a directory lock.
   Windows uses a directory-specific lock file under the user’s temporary
   directory, so concurrent Windows builds should share that directory. Readers
   can still observe an update in progress. Each decoding pass checks the

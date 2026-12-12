@@ -226,14 +226,11 @@ fn publish_mapped_bundle(path: &Path, code: &str, staged: &Path, map: &Path) -> 
     } else {
         None
     };
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".cribo-");
-    #[cfg(unix)]
-    if previous.is_none() {
-        use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(fs::Permissions::from_mode(0o666));
-    }
-    let mut next = builder.tempfile_in(&directory)?;
+    // Keep the owner-only staging mode on first publication. On rebuild,
+    // copy the existing permissions only after the new contents are complete.
+    let mut next = tempfile::Builder::new()
+        .prefix(".cribo-")
+        .tempfile_in(&directory)?;
     next.write_all(code.as_bytes())?;
     next.flush()?;
     let backup = if let Some(permissions) = previous {

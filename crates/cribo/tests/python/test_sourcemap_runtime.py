@@ -424,6 +424,29 @@ def test_private_formatter_does_not_claim_project_name(rt):
                 sys.modules["traceback"] = original
 
 
+def test_uncached_transitive_dependency_stays_private(rt):
+    with tempfile.TemporaryDirectory() as directory:
+        with open(
+            os.path.join(directory, "textwrap.py"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write("PROJECT_MODULE = True\n")
+        previous = {
+            key: sys.modules.pop(key, None) for key in ("traceback", "textwrap")
+        }
+        sys.path.insert(0, directory)
+        try:
+            formatter = rt._import("traceback", os.path.join(directory, "app.py"))
+            assert formatter.format_exception_only(ValueError, ValueError("boom"))
+            assert "textwrap" not in sys.modules
+            assert __import__("textwrap").PROJECT_MODULE
+        finally:
+            sys.path.pop(0)
+            for key, module in previous.items():
+                sys.modules.pop(key, None)
+                if module is not None:
+                    sys.modules[key] = module
+
+
 def test_private_threading_leaves_uncached_project_name_available(rt):
     with tempfile.TemporaryDirectory() as directory:
         with open(
