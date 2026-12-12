@@ -55,7 +55,7 @@ jobs:
       - run: cargo fmt --all --check
 
       - name: Spell Check Repo
-        uses: crate-ci/typos@8a48f81b6c64dcfea44b3633223084c4be58ac5f # v1
+        uses: crate-ci/typos@53821664afd79bb88fcdd22fdc2f49d8d3f6cac9 # v1
 
       - name: SonarQube Scan
         uses: SonarSource/sonarqube-scan-action@v7
