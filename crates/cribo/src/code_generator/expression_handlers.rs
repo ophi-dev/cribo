@@ -151,9 +151,8 @@ pub(super) fn resolve_import_aliases_in_expr(
             resolve_import_aliases_in_expr(&mut bin_op.right, import_aliases);
         }
         Expr::Compare(cmp) => {
-            resolve_import_aliases_in_expr(&mut cmp.left, import_aliases);
-            for comparator in &mut cmp.comparators {
-                resolve_import_aliases_in_expr(comparator, import_aliases);
+            for operand in &mut cmp.operands {
+                resolve_import_aliases_in_expr(operand, import_aliases);
             }
         }
         Expr::If(if_exp) => {
@@ -309,9 +308,8 @@ pub(crate) fn rewrite_aliases_in_expr(
             rewrite_aliases_in_expr(&mut unaryop.operand, alias_to_canonical);
         }
         Expr::Compare(compare) => {
-            rewrite_aliases_in_expr(&mut compare.left, alias_to_canonical);
-            for comparator in &mut compare.comparators {
-                rewrite_aliases_in_expr(comparator, alias_to_canonical);
+            for operand in &mut compare.operands {
+                rewrite_aliases_in_expr(operand, alias_to_canonical);
             }
         }
         Expr::BoolOp(boolop) => {
@@ -471,16 +469,7 @@ pub(crate) fn rewrite_aliases_in_expr(
             // If any expressions were changed, rebuild the f-string
             if any_changed {
                 // Preserve the original flags from the f-string
-                let original_flags = fstring
-                    .value
-                    .iter()
-                    .find_map(|part| match part {
-                        ruff_python_ast::FStringPart::FString(f) => Some(f),
-                        ruff_python_ast::FStringPart::Literal(_) => None,
-                    })
-                    .map_or_else(ruff_python_ast::FStringFlags::empty, |fstring_part| {
-                        fstring_part.flags
-                    });
+                let original_flags = expressions::get_fstring_flags(&fstring.value);
                 let new_fstring = ruff_python_ast::FString {
                     node_index: AtomicNodeIndex::NONE,
                     elements: ruff_python_ast::InterpolatedStringElements::from(new_elements),
@@ -592,17 +581,10 @@ pub(super) fn transform_expr_for_lifted_globals(
             );
         }
         Expr::Compare(compare) => {
-            transform_expr_for_lifted_globals(
-                bundler,
-                &mut compare.left,
-                lifted_names,
-                global_info,
-                in_function_with_globals,
-            );
-            for comparator in &mut compare.comparators {
+            for operand in &mut compare.operands {
                 transform_expr_for_lifted_globals(
                     bundler,
-                    comparator,
+                    operand,
                     lifted_names,
                     global_info,
                     in_function_with_globals,

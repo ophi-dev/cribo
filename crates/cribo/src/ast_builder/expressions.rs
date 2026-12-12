@@ -8,7 +8,7 @@ use ruff_python_ast::{
     AtomicNodeIndex, BoolOp, CmpOp, Expr, ExprAttribute, ExprBinOp, ExprBoolOp, ExprBooleanLiteral,
     ExprCall, ExprCompare, ExprContext, ExprIf, ExprList, ExprName, ExprNoneLiteral,
     ExprNumberLiteral, ExprStringLiteral, ExprSubscript, ExprTuple, ExprUnaryOp, FStringFlags,
-    FStringPart, FStringValue, Int, Keyword, Number, Operator, StringLiteral, StringLiteralFlags,
+    FStringValue, Int, Keyword, Number, Operator, StringLiteral, StringLiteralFlags,
     StringLiteralValue, UnaryOp,
 };
 use ruff_text_size::{TextRange, TextSize};
@@ -163,7 +163,7 @@ pub(crate) fn call(func: Expr, args: Vec<Expr>, keywords: Vec<Keyword>) -> Expr 
     Expr::Call(ExprCall {
         func: Box::new(func),
         arguments: ruff_python_ast::Arguments {
-            args: args.into_boxed_slice(),
+            args: args.into(),
             keywords: keywords.into(),
             range: TextRange::default(),
             node_index: AtomicNodeIndex::NONE,
@@ -316,15 +316,9 @@ pub(crate) fn simple_namespace_ctor() -> Expr {
 /// ```
 pub(crate) fn get_fstring_flags(value: &FStringValue) -> FStringFlags {
     value
-        .iter()
-        .find_map(|part| {
-            if let FStringPart::FString(f) = part {
-                Some(f.flags)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(FStringFlags::empty)
+        .f_strings()
+        .next()
+        .map_or_else(FStringFlags::empty, |f| f.flags)
 }
 
 /// Create a subscript expression: obj[key]
@@ -468,9 +462,8 @@ fn compare(left: Expr, op: CmpOp, right: Expr) -> Expr {
     Expr::Compare(ExprCompare {
         node_index: AtomicNodeIndex::NONE,
         range: TextRange::default(),
-        left: Box::new(left),
         ops: Box::new([op]),
-        comparators: Box::new([right]),
+        operands: Box::new([left, right]),
     })
 }
 
@@ -513,13 +506,7 @@ pub(crate) fn if_exp(condition: Expr, body: Expr, orelse: Expr) -> Expr {
 /// let expr = in_op(left, right);
 /// ```
 pub(crate) fn in_op(left: Expr, right: Expr) -> Expr {
-    Expr::Compare(ExprCompare {
-        left: Box::new(left),
-        ops: Box::new([CmpOp::In]),
-        comparators: Box::new([right]),
-        range: TextRange::default(),
-        node_index: AtomicNodeIndex::NONE,
-    })
+    compare(left, CmpOp::In, right)
 }
 
 /// Creates a keyword argument node.

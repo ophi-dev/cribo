@@ -187,7 +187,7 @@ fn create_cribo_module_class() -> Stmt {
         node_index: AtomicNodeIndex::NONE,
         name: Identifier::new(CRIBO_MODULE_CLASS, TextRange::default()),
         arguments: Some(Box::new(Arguments {
-            args: Box::new([]),
+            args: vec![].into(),
             keywords: vec![].into(),
             range: TextRange::default(),
             node_index: AtomicNodeIndex::NONE,
@@ -397,7 +397,7 @@ fn create_cribo_class() -> Stmt {
         node_index: AtomicNodeIndex::NONE,
         name: Identifier::new(CRIBO_CLASS, TextRange::default()),
         arguments: Some(Box::new(Arguments {
-            args: Box::new([]),
+            args: vec![].into(),
             keywords: vec![].into(),
             range: TextRange::default(),
             node_index: AtomicNodeIndex::NONE,

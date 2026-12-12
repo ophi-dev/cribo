@@ -263,13 +263,11 @@ pub(crate) fn accesses_own_sys_modules_entry(body: &[ruff_python_ast::Stmt]) -> 
                 }
                 // __name__ in sys.modules / __name__ not in sys.modules
                 Expr::Compare(compare)
-                    if is_dunder_name(&compare.left)
-                        && compare.ops.iter().zip(compare.comparators.iter()).any(
-                            |(op, comparator)| {
-                                matches!(op, CmpOp::In | CmpOp::NotIn)
-                                    && self.is_sys_modules(comparator)
-                            },
-                        ) =>
+                    if compare.iter().any(|(left, op, right)| {
+                        is_dunder_name(left)
+                            && matches!(op, CmpOp::In | CmpOp::NotIn)
+                            && self.is_sys_modules(right)
+                    }) =>
                 {
                     self.found = true;
                     return;
@@ -557,12 +555,11 @@ pub(crate) fn sys_modules_observed_module_names(
                     self.record_key(&subscript.slice);
                 }
                 Expr::Compare(compare) => {
-                    for (op, comparator) in compare.ops.iter().zip(compare.comparators.iter()) {
+                    for (left, op, right) in compare.iter() {
                         if matches!(op, CmpOp::In | CmpOp::NotIn)
-                            && (self.is_sys_modules(comparator)
-                                || self.is_sys_modules_view(comparator))
+                            && (self.is_sys_modules(right) || self.is_sys_modules_view(right))
                         {
-                            self.record_key(&compare.left);
+                            self.record_key(left);
                         }
                     }
                 }
@@ -905,14 +902,11 @@ pub(crate) fn imported_module_dunder_read_targets(
             // types.ModuleType`, `provider.__class__ is types.ModuleType`)
             // observe the same distinction
             if let Expr::Compare(compare) = expr {
-                let operands: Vec<&Expr> = std::iter::once(&*compare.left)
-                    .chain(compare.comparators.iter())
-                    .collect();
-                for pair in operands.windows(2) {
-                    let subject = if self.is_module_type_expr(pair[0]) {
-                        pair[1]
-                    } else if self.is_module_type_expr(pair[1]) {
-                        pair[0]
+                for (left, _, right) in compare.iter() {
+                    let subject = if self.is_module_type_expr(left) {
+                        right
+                    } else if self.is_module_type_expr(right) {
+                        left
                     } else {
                         continue;
                     };
@@ -1055,6 +1049,22 @@ mod tests {
     use ruff_python_parser::parse_module;
 
     use super::*;
+
+    /// Membership tests use the operand immediately before each operator in a chain.
+    #[test]
+    fn sys_modules_membership_in_chained_comparisons() {
+        let parsed = parse_module(r#"__name__ == "provider" in sys.modules"#)
+            .expect("valid chained comparison");
+        let body = &parsed.syntax().body;
+        assert!(!accesses_own_sys_modules_entry(body));
+        let names = sys_modules_observed_module_names(body);
+        assert_eq!(names.len(), 1);
+        assert!(names.contains("provider"));
+
+        let parsed = parse_module(r#""provider" == __name__ not in sys.modules"#)
+            .expect("valid chained comparison");
+        assert!(accesses_own_sys_modules_entry(&parsed.syntax().body));
+    }
 
     #[test]
     fn test_extract_string_list_from_list() {

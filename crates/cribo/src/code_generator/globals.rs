@@ -329,15 +329,9 @@ fn transform_introspection_in_expr(
             // They have their own isolated scope
         }
         Expr::Compare(compare_expr) => {
-            transform_introspection_in_expr(
-                &mut compare_expr.left,
-                target_fn,
-                recurse_into_scopes,
-                module_var_name,
-            );
-            for comparator in &mut compare_expr.comparators {
+            for operand in &mut compare_expr.operands {
                 transform_introspection_in_expr(
-                    comparator,
+                    operand,
                     target_fn,
                     recurse_into_scopes,
                     module_var_name,

@@ -503,9 +503,8 @@ impl ExpressionRewriter {
                 }
             }
             Expr::Compare(compare_expr) => {
-                Self::transform_expr(transformer, &mut compare_expr.left);
-                for comparator in &mut compare_expr.comparators {
-                    Self::transform_expr(transformer, comparator);
+                for operand in &mut compare_expr.operands {
+                    Self::transform_expr(transformer, operand);
                 }
             }
             Expr::If(if_expr) => {
