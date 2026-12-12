@@ -199,16 +199,16 @@ def _cribo_sm_import(
             if spec.origin and _getattr(cached_spec, "origin", None) == spec.origin:
                 return cached
             return load_private()
-        # Application threads dispatch through the interpreter's threading
-        # module. When that name is free, populate the public cache normally
-        # even if a formatter dependency needs a private copy.
-        if name != "threading":
-            application = external.PathFinder.find_spec(name, saved_path)
-            if (
-                application is not None
-                and application.origin != resolve(name, filtered).origin
-            ) or needs_private_import():
-                return load_private()
+        # Keep the application cache untouched if it resolves a project file.
+        # Share threading for worker hooks when both searches resolve stdlib.
+        application = external.PathFinder.find_spec(name, saved_path)
+        if (
+            application is not None
+            and application.origin != resolve(name, filtered).origin
+        ):
+            return load_private()
+        if name != "threading" and needs_private_import():
+            return load_private()
         finders = _sys.meta_path
         finders.insert(0, finder)
         try:
@@ -380,7 +380,7 @@ class _CriboSourceMapRuntime(object):
                 if isinstance(item, tuple)
                 and any(weak() is not None for weak in item[0].values())
             ]
-            registry.append((codes, metadata))
+            registry.append((codes, id(frame.f_globals), metadata))
             # The newest hook handles every live build. Retaining earlier
             # bound methods here would also retain all their module globals.
             for owner, attr, hook, kind in (
@@ -938,7 +938,8 @@ class _CriboSourceMapRuntime(object):
             seen.add(_id(exc))
             while tb is not None:
                 code = tb.tb_frame.f_code
-                needed.setdefault(_id(code), (code, _set()))[1].add(tb.tb_lineno)
+                key = (_id(code), _id(tb.tb_frame.f_globals))
+                needed.setdefault(key, (code, _set()))[1].add(tb.tb_lineno)
                 tb = tb.tb_next
             cause = _getattr(exc, "__cause__", None)
             if cause is not None:
@@ -1112,7 +1113,7 @@ class _CriboSourceMapRuntime(object):
             lineno = traceback_obj.tb_lineno
             name = frame.f_code.co_name
             mapped_frame = False
-            bundle_map = maps_by_code.get(_id(frame.f_code))
+            bundle_map = maps_by_code.get((_id(frame.f_code), _id(frame.f_globals)))
             if bundle_map is not None:
                 table, sources, names, map_dir = bundle_map
                 mapped = table.get(lineno)
@@ -1292,17 +1293,25 @@ class _CriboSourceMapRuntime(object):
             if self._chain_has_group(exc_value):
                 return False
             needed = self._collect_needed(exc_value, traceback_obj)
-            builds = []
-            for codes, metadata in self._sys._cribo_sm_runtimes[:]:
-                matches = [
-                    key
-                    for key, (code, _) in needed.items()
-                    if key in codes and codes[key]() is code
-                ]
-                if matches:
-                    builds.append((matches, metadata))
+            # A host may execute one compiled object in separate namespaces.
+            # Keep only integer namespace identities, and decline any frame
+            # that still matches more than one distinct build.
+            owners = {}
+            for codes, namespace, metadata in self._sys._cribo_sm_runtimes[:]:
+                for key, (code, _) in needed.items():
+                    if (
+                        key[1] == namespace
+                        and key[0] in codes
+                        and codes[key[0]]() is code
+                    ):
+                        owners.setdefault(key, _set()).add(metadata)
+            builds = {}
+            for key, identities in owners.items():
+                if _len(identities) == 1:
+                    for metadata in identities:
+                        builds.setdefault(metadata, []).append(key)
             maps_by_code = {}
-            for matches, metadata in builds:
+            for metadata, matches in builds.items():
                 lines = _set()
                 for key in matches:
                     lines.update(needed[key][1])

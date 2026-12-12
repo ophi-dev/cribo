@@ -142,10 +142,11 @@ def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getatt
             if spec.origin and _getattr(cached_spec, "origin", None) == spec.origin:
                 return cached
             return load_private()
-        if name != "threading":
-            application = external.PathFinder.find_spec(name, saved_path)
-            if application is not None and application.origin != resolve(name, filtered).origin or needs_private_import():
-                return load_private()
+        application = external.PathFinder.find_spec(name, saved_path)
+        if application is not None and application.origin != resolve(name, filtered).origin:
+            return load_private()
+        if name != "threading" and needs_private_import():
+            return load_private()
         finders = _sys.meta_path
         finders.insert(0, finder)
         try:
@@ -243,7 +244,7 @@ class _CriboSourceMapRuntime(object):
                 registry = []
                 self._sys._cribo_sm_runtimes = registry
             registry[:] = [item for item in registry if isinstance(item, tuple) and any(weak() is not None for weak in item[0].values())]
-            registry.append((codes, metadata))
+            registry.append((codes, id(frame.f_globals), metadata))
             for owner, attr, hook, kind in ((self._sys, "excepthook", self.excepthook, "excepthook"), (self._sys, "unraisablehook", self.unraisablehook, "unraisablehook"), (self._threading, "excepthook", self.threading_hook, "threading_hook")):
                 previous = getattr(owner, attr)
                 prev_attr = "_prev_" + kind
@@ -679,7 +680,8 @@ class _CriboSourceMapRuntime(object):
             seen.add(_id(exc))
             while tb is not None:
                 code = tb.tb_frame.f_code
-                needed.setdefault(_id(code), (code, _set()))[1].add(tb.tb_lineno)
+                key = _id(code), _id(tb.tb_frame.f_globals)
+                needed.setdefault(key, (code, _set()))[1].add(tb.tb_lineno)
                 tb = tb.tb_next
             cause = _getattr(exc, "__cause__", None)
             if cause is not None:
@@ -807,7 +809,7 @@ class _CriboSourceMapRuntime(object):
             lineno = traceback_obj.tb_lineno
             name = frame.f_code.co_name
             mapped_frame = False
-            bundle_map = maps_by_code.get(_id(frame.f_code))
+            bundle_map = maps_by_code.get((_id(frame.f_code), _id(frame.f_globals)))
             if bundle_map is not None:
                 table, sources, names, map_dir = bundle_map
                 mapped = table.get(lineno)
@@ -920,13 +922,18 @@ class _CriboSourceMapRuntime(object):
             if self._chain_has_group(exc_value):
                 return False
             needed = self._collect_needed(exc_value, traceback_obj)
-            builds = []
-            for codes, metadata in self._sys._cribo_sm_runtimes[:]:
-                matches = [key for key, (code, _) in needed.items() if key in codes and codes[key]() is code]
-                if matches:
-                    builds.append((matches, metadata))
+            owners = {}
+            for codes, namespace, metadata in self._sys._cribo_sm_runtimes[:]:
+                for key, (code, _) in needed.items():
+                    if key[1] == namespace and key[0] in codes and codes[key[0]]() is code:
+                        owners.setdefault(key, _set()).add(metadata)
+            builds = {}
+            for key, identities in owners.items():
+                if _len(identities) == 1:
+                    for metadata in identities:
+                        builds.setdefault(metadata, []).append(key)
             maps_by_code = {}
-            for matches, metadata in builds:
+            for metadata, matches in builds.items():
                 lines = _set()
                 for key in matches:
                     lines.update(needed[key][1])

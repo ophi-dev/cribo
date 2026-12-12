@@ -424,6 +424,24 @@ def test_private_formatter_does_not_claim_project_name(rt):
                 sys.modules["traceback"] = original
 
 
+def test_private_threading_leaves_uncached_project_name_available(rt):
+    with tempfile.TemporaryDirectory() as directory:
+        with open(
+            os.path.join(directory, "threading.py"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write("PROJECT_MODULE = True\n")
+        original = sys.modules.pop("threading")
+        sys.path.insert(0, directory)
+        try:
+            private = rt._import("threading", os.path.join(directory, "app.py"))
+            assert private.local
+            assert "threading" not in sys.modules
+            assert __import__("threading").PROJECT_MODULE
+        finally:
+            sys.path.pop(0)
+            sys.modules["threading"] = original
+
+
 def test_reporter_with_raising_attributes(rt):
     class Reporter:
         @property

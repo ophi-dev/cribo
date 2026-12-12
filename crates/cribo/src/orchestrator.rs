@@ -172,49 +172,100 @@ fn stage_map_file(map_path: &Path, map_json: &str) -> std::io::Result<PathBuf> {
     }
 }
 
-/// Lock the existing inode before reading or truncating its contents.
-fn lock_bundle(path: &Path) -> std::io::Result<fs::File> {
-    let file = fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    file.lock()?;
-    Ok(file)
+/// A stable lock must outlive replacement of either output inode. Unix can
+/// lock the parent directory directly. On Windows use a persistent lock file
+/// in the user's temporary directory, keyed by the canonical directory.
+fn publication_lock(directory: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        fs::File::open(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        use sha2::{Digest as _, Sha256};
+
+        let digest = Sha256::digest(directory.as_os_str().as_encoded_bytes());
+        let mut name = String::from("cribo-");
+        for byte in digest {
+            write!(name, "{byte:02x}").expect("writing to a string cannot fail");
+        }
+        name.push_str(".lock");
+        let path = std::env::temp_dir().join(name);
+        fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    }
 }
 
-/// Overwrite the locked bundle, including when restoring its previous contents.
-fn overwrite_bundle(file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::{Seek as _, Write as _};
-    file.rewind()?;
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    file.flush()
-}
-
-/// Keep the writer lock through publication and roll back on either write failure.
+/// Keep the old bundle inode available until both new files are published.
+/// A hard link preserves even a write-only file without copying its contents.
 fn publish_mapped_bundle(path: &Path, code: &str, staged: &Path, map: &Path) -> Result<()> {
-    use std::io::Read as _;
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory = fs::canonicalize(parent)?;
+    let lock = publication_lock(&directory)?;
+    lock.lock()?;
     anyhow::ensure!(
         !map.is_dir(),
         "Map destination is a directory: {}",
         map.display()
     );
-    let mut file = lock_bundle(path)
-        .with_context(|| format!("Failed to lock output file: {}", path.display()))?;
-    let mut previous = Vec::new();
-    file.read_to_end(&mut previous)?;
-    let result = overwrite_bundle(&mut file, code.as_bytes())
-        .with_context(|| format!("Failed to write output file: {}", path.display()))
-        .and_then(|()| {
-            fs::rename(staged, map)
-                .with_context(|| format!("Failed to publish source map file: {}", map.display()))
-        });
-    if let Err(err) = result {
-        overwrite_bundle(&mut file, &previous)
-            .with_context(|| format!("{err:#}. Failed to restore {}", path.display()))?;
-        return Err(err);
+
+    let previous = if path.try_exists()? {
+        // Check the same write permission an in-place rebuild would require.
+        let file = fs::File::options().write(true).open(path)?;
+        let metadata = file.metadata()?;
+        anyhow::ensure!(metadata.is_file(), "Expected a file at {}", path.display());
+        Some(metadata.permissions())
+    } else {
+        None
+    };
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".cribo-");
+    #[cfg(unix)]
+    if previous.is_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut next = builder.tempfile_in(&directory)?;
+    next.write_all(code.as_bytes())?;
+    next.flush()?;
+    let backup = if let Some(permissions) = previous {
+        next.as_file().set_permissions(permissions)?;
+        let backup = next.path().with_extension("bak");
+        fs::hard_link(path, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+    if let Err(err) = next.into_temp_path().persist(path) {
+        if let Some(backup) = backup {
+            fs::remove_file(backup)?;
+        }
+        return Err(err).with_context(|| format!("Failed to publish {}", path.display()));
+    }
+    if let Err(err) = fs::rename(staged, map) {
+        if let Some(backup) = backup {
+            fs::rename(&backup, path).with_context(|| {
+                format!(
+                    "Map publication failed ({err}), previous bundle preserved at {}",
+                    backup.display()
+                )
+            })?;
+        } else {
+            fs::remove_file(path)?;
+        }
+        return Err(err)
+            .with_context(|| format!("Failed to publish source map file: {}", map.display()));
+    }
+    if let Some(backup) = backup {
+        fs::remove_file(backup)?;
     }
     Ok(())
 }
@@ -2681,15 +2732,46 @@ mod tests {
         Ok(())
     }
 
+    /// A failed first build must leave no placeholder bundle.
+    #[test]
+    fn failed_first_map_rename_leaves_no_output() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("app.py");
+        let map = source_map_path_for(&path);
+        assert!(publish_mapped_bundle(&path, "new", &dir.path().join("missing"), &map).is_err());
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    /// Publishing requires write access but never reads back an existing bundle.
+    #[cfg(unix)]
+    #[test]
+    fn rebuild_write_only_bundle() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new()?;
+        let path = dir.path().join("app.py");
+        let map = source_map_path_for(&path);
+        fs::write(&path, "previous bundle")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o200))?;
+        let staged = stage_map_file(&map, "map")?;
+        publish_mapped_bundle(&path, "new", &staged, &map)?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o200);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(fs::read_to_string(path)?, "new");
+        Ok(())
+    }
+
     /// A competing writer cannot acquire the bundle until the publisher drops its handle.
     #[test]
     fn bundle_lock_spans_map_publication() -> Result<()> {
         let dir = TempDir::new()?;
         let path = dir.path().join("bundle.py");
         fs::write(&path, "previous contents")?;
-        let mut publisher = lock_bundle(&path)?;
-        overwrite_bundle(&mut publisher, b"new")?;
-        let competitor = fs::File::options().write(true).open(&path)?;
+        let directory = fs::canonicalize(dir.path())?;
+        let publisher = publication_lock(&directory)?;
+        publisher.lock()?;
+        fs::write(&path, "new")?;
+        let competitor = publication_lock(&directory)?;
         assert!(matches!(
             competitor.try_lock(),
             Err(fs::TryLockError::WouldBlock)

@@ -1,5 +1,7 @@
 #![expect(clippy::disallowed_methods)] // insta macros use unwrap internally
 
+#[path = "common/command.rs"]
+mod command;
 mod common;
 
 use std::{
@@ -27,13 +29,9 @@ static FIXTURE_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Run cribo with given arguments and return (stdout, stderr, `exit_code`).
 /// When a fixture provides a fake virtual environment, it is exposed via `VIRTUAL_ENV`.
 fn run_cribo(args: &[&str], virtualenv: Option<&Path>) -> (String, String, i32) {
-    let cribo_exe = env!("CARGO_BIN_EXE_cribo");
-
-    let mut command = Command::new(cribo_exe);
+    let mut command = command::isolated_cribo();
     command
         .args(args)
-        .env_remove("CRIBO_SOURCEMAP")
-        .env_remove("CRIBO_SOURCES_CONTENT")
         .env("RUST_LOG", "off")
         .env("CARGO_TERM_COLOR", "never")
         .env("NO_COLOR", "1");

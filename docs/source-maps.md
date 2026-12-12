@@ -241,14 +241,19 @@ Known limitations (documented in the README as well):
 
 ## Review-Driven Refinements (PR #570)
 
-- **Concurrent linked and external builds** lock the output before truncating
-  it and hold the lock until the staged map replaces its predecessor. Readers
+- **Concurrent linked and external builds** serialize publication by directory.
+  The publisher stages both files and keeps a hard link to an existing bundle
+  until the map rename succeeds. A failed rename restores the old inode or
+  removes the new bundle on a first build. Replacing an existing bundle
+  requires a filesystem that supports hard links. Unix uses a directory lock.
+  Windows uses a directory-specific lock file under the user’s temporary
+  directory, so concurrent Windows builds should share that directory. Readers
   can still observe an update in progress. Each decoding pass checks the
   digest of the bytes it actually read, including for inline bundles that
   can change in place. The decoder stops interpreting mappings once it has
   the requested frames and finishes hashing the remaining chunks.
-- **Stacked bundles** associate map metadata with weak references to live
-  code objects. This distinguishes older functions from a rebuild at the
+- **Stacked bundles** associate map metadata with the execution namespace
+  and weak references to live code objects. This distinguishes older functions from a rebuild at the
   same path. When a traceback crosses builds, the runtime verifies an
   explicit map override against each build and falls back to its own map.
 - **Windows source paths** use file URLs for absolute drive and network

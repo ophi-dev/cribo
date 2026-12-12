@@ -3,6 +3,8 @@
 //! Each test drives the cribo binary end-to-end and inspects the emitted
 //! bundle and/or `.map` file. See `docs/source-maps.md` for the design.
 
+#[path = "common/command.rs"]
+mod command;
 mod common;
 
 use std::{fs, path::Path, process::Command};
@@ -35,18 +37,9 @@ fn fixture_project() -> TempDir {
     ])
 }
 
-/// Isolate delivery-mode defaults from the environment of the test runner.
-fn cribo_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cribo"));
-    command
-        .env_remove("CRIBO_SOURCEMAP")
-        .env_remove("CRIBO_SOURCES_CONTENT");
-    command
-}
-
 /// Run the cribo binary with `args`, returning (status success, stdout, stderr).
 fn run_cribo(args: &[&str]) -> (bool, String, String) {
-    let output = cribo_command()
+    let output = command::isolated_cribo()
         .args(args)
         .output()
         .expect("run cribo binary");
@@ -451,18 +444,19 @@ fn run_python(bundle: &Path, envs: &[(&str, &str)]) -> (bool, String, String) {
 
 /// Whether the selected test interpreter is at least Python 3.`minor`.
 fn python_at_least(minor: u8) -> bool {
-    let output = Command::new(common::get_python_executable())
+    let status = Command::new(common::get_python_executable())
         .args([
+            "-I",
+            "-S",
             "-c",
-            &format!("import sys; print(int(sys.version_info >= (3, {minor})))"),
+            &format!("import sys; raise SystemExit(0 if sys.version_info >= (3, {minor}) else 1)"),
         ])
-        .output()
+        .status()
         .expect("launch Python version probe");
-    assert!(output.status.success(), "Python probe failed: {output:?}");
-    match String::from_utf8_lossy(&output.stdout).trim() {
-        "1" => true,
-        "0" => false,
-        unexpected => panic!("unexpected Python version probe response: {unexpected}"),
+    match status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        _ => panic!("Python version probe failed: {status}"),
     }
 }
 
@@ -898,7 +892,7 @@ fn cli_sourcemap_flag_overrides_config_file() {
 fn env_var_enables_sourcemap_generation() {
     let dir = fixture_project();
     let out = dir.path().join("bundle.py");
-    let output = cribo_command()
+    let output = command::isolated_cribo()
         .args([
             "--entry",
             &entry_arg(&dir),
@@ -934,7 +928,7 @@ fn invalid_sourcemap_env_values_warn_and_are_ignored() {
         "sourcemap = \"external\"\nsources-content = false\n",
     )
     .expect("write baseline");
-    let output = cribo_command()
+    let output = command::isolated_cribo()
         .args([
             "--entry",
             &entry_arg(&dir),
@@ -1974,7 +1968,7 @@ fn linked_comment_encodes_non_utf8_names() {
     name.push(0xFF);
     name.extend_from_slice(b"dle.py");
     let out = dir.path().join(OsString::from_vec(name));
-    let output = cribo_command()
+    let output = command::isolated_cribo()
         .arg("--entry")
         .arg(dir.path().join("main.py"))
         .arg("--output")
@@ -2420,7 +2414,7 @@ fn digest_survives_entry_docstring_with_placeholder() {
 #[test]
 fn bare_output_filename_anchors_sources_to_current_directory() {
     let dir = fixture_project();
-    let output = cribo_command()
+    let output = command::isolated_cribo()
         .args([
             "--entry",
             "main.py",
@@ -2594,7 +2588,7 @@ fn non_utf8_source_paths_are_encoded_and_decoded() {
     .expect("write helper.py");
 
     let bundle = dir.path().join("bundle.py");
-    let output = cribo_command()
+    let output = command::isolated_cribo()
         .arg("--entry")
         .arg(source_dir.join("main.py"))
         .arg("--output")
@@ -2662,4 +2656,43 @@ fn map_directory_preserves_bundle() {
     ]);
     assert!(!ok);
     assert_eq!(fs::read_to_string(output).expect("bundle"), "original");
+}
+
+/// Two executions of one code object must resolve paths using their own globals.
+#[test]
+fn shared_code_uses_execution_directory() {
+    let dir = make_project(&[(
+        "main.py",
+        "def fail():\n    raise ValueError('first')\nassert callable(fail)\n",
+    )]);
+    let bundle = bundle_crash_project(&dir, "--sourcemap=linked");
+    let other = TempDir::new().expect("second directory");
+    fs::copy(
+        bundle.with_extension("py.map"),
+        other.path().join("bundle.py.map"),
+    )
+    .expect("copy map");
+    let driver = dir.path().join("driver.py");
+    fs::write(
+        &driver,
+        format!(
+            r"import os
+first = {bundle:?}
+second = {other:?}
+with open(first, 'rb') as source:
+    code = compile(source.read(), first, 'exec')
+one = {{'__file__': first}}
+two = {{'__file__': second}}
+exec(code, one)
+exec(code, two)
+one['fail']()
+",
+            other = other.path().join("bundle.py")
+        ),
+    )
+    .expect("write host");
+    let (ok, _, stderr) = run_python(&driver, &[]);
+    assert!(!ok);
+    assert!(stderr.contains("main.py\", line 2, in fail"), "{stderr}");
+    assert!(stderr.contains("raise ValueError('first')"), "{stderr}");
 }
