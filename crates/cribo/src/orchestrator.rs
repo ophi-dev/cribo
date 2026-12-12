@@ -128,15 +128,9 @@ fn stage_map_file(map_path: &Path, map_json: &str) -> std::io::Result<PathBuf> {
         0
     }
 
-    let base_name = map_path.file_name().map_or_else(
-        || std::ffi::OsString::from("bundle.py.map"),
-        std::ffi::OsStr::to_os_string,
-    );
     let mut attempt = 0_u32;
     loop {
-        let mut tmp_name = base_name.clone();
-        tmp_name.push(format!(".{}.tmp", staging_suffix(attempt)));
-        let tmp_path = map_path.with_file_name(tmp_name);
+        let tmp_path = map_path.with_file_name(format!(".cribo-{}.tmp", staging_suffix(attempt)));
         let mut open_options = fs::OpenOptions::new();
         open_options.write(true).create_new(true);
         #[cfg(unix)]
@@ -178,22 +172,51 @@ fn stage_map_file(map_path: &Path, map_json: &str) -> std::io::Result<PathBuf> {
     }
 }
 
-/// Write a bundle under an exclusive lock and keep it locked until map publication.
-/// Opening with truncation would destroy the previous writer's output before
-/// acquiring the lock. The bundle stays at the same inode across rebuilds.
-fn write_locked_bundle(path: &Path, code: &str) -> std::io::Result<fs::File> {
-    use std::io::Write as _;
-
-    let mut file = fs::File::options()
+/// Lock the existing inode before reading or truncating its contents.
+fn lock_bundle(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::File::options()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)?;
     file.lock()?;
-    file.set_len(0)?;
-    file.write_all(code.as_bytes())?;
-    file.flush()?;
     Ok(file)
+}
+
+/// Overwrite the locked bundle, including when restoring its previous contents.
+fn overwrite_bundle(file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek as _, Write as _};
+    file.rewind()?;
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+/// Keep the writer lock through publication and roll back on either write failure.
+fn publish_mapped_bundle(path: &Path, code: &str, staged: &Path, map: &Path) -> Result<()> {
+    use std::io::Read as _;
+    anyhow::ensure!(
+        !map.is_dir(),
+        "Map destination is a directory: {}",
+        map.display()
+    );
+    let mut file = lock_bundle(path)
+        .with_context(|| format!("Failed to lock output file: {}", path.display()))?;
+    let mut previous = Vec::new();
+    file.read_to_end(&mut previous)?;
+    let result = overwrite_bundle(&mut file, code.as_bytes())
+        .with_context(|| format!("Failed to write output file: {}", path.display()))
+        .and_then(|()| {
+            fs::rename(staged, map)
+                .with_context(|| format!("Failed to publish source map file: {}", map.display()))
+        });
+    if let Err(err) = result {
+        overwrite_bundle(&mut file, &previous)
+            .with_context(|| format!("{err:#}. Failed to restore {}", path.display()))?;
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Type alias for module processing queue
@@ -913,26 +936,11 @@ impl BundleOrchestrator {
                     map_path.display()
                 )
             })?;
-            let _locked_bundle = write_locked_bundle(bundle_path, &bundled_code)
-                .inspect_err(|_| {
+            publish_mapped_bundle(bundle_path, &bundled_code, &tmp_path, &map_path).inspect_err(
+                |_| {
                     let _ = fs::remove_file(&tmp_path);
-                })
-                .with_context(|| {
-                    format!("Failed to write output file: {}", output_path.display())
-                })?;
-            // std's rename replaces an existing destination on every platform
-            // (MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows). The one
-            // residual case is a read-only destination on Windows, so fall
-            // back to remove-then-rename before giving up.
-            let publish = fs::rename(&tmp_path, &map_path).or_else(|_| {
-                fs::remove_file(&map_path).and_then(|()| fs::rename(&tmp_path, &map_path))
-            });
-            if let Err(err) = publish {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err).with_context(|| {
-                    format!("Failed to publish source map file: {}", map_path.display())
-                });
-            }
+                },
+            )?;
             info!("Source map written to: {}", map_path.display());
         } else {
             fs::write(bundle_path, bundled_code).with_context(|| {
@@ -2659,13 +2667,28 @@ mod tests {
 
     use super::*;
 
+    /// Losing a staged map immediately before rename restores the old pair.
+    #[test]
+    fn failed_map_rename_restores_bundle() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("app.py");
+        let map = source_map_path_for(&path);
+        fs::write(&path, "previous bundle")?;
+        fs::write(&map, "previous map")?;
+        assert!(publish_mapped_bundle(&path, "new", &dir.path().join("missing"), &map).is_err());
+        assert_eq!(fs::read_to_string(path)?, "previous bundle");
+        assert_eq!(fs::read_to_string(map)?, "previous map");
+        Ok(())
+    }
+
     /// A competing writer cannot acquire the bundle until the publisher drops its handle.
     #[test]
     fn bundle_lock_spans_map_publication() -> Result<()> {
         let dir = TempDir::new()?;
         let path = dir.path().join("bundle.py");
         fs::write(&path, "previous contents")?;
-        let publisher = write_locked_bundle(&path, "new")?;
+        let mut publisher = lock_bundle(&path)?;
+        overwrite_bundle(&mut publisher, b"new")?;
         let competitor = fs::File::options().write(true).open(&path)?;
         assert!(matches!(
             competitor.try_lock(),

@@ -395,6 +395,17 @@ impl ParallelWalker<'_> {
         // inside such a literal is attributed to the statement's single
         // generated line, which the record above already covers.
 
+        self.record_definition_headers(generated, original, frame_name);
+        self.walk_nested_suites(generated, original, frame_name);
+    }
+
+    /// Map decorators and definition headers before recording any body statements.
+    fn record_definition_headers(
+        &mut self,
+        generated: &Stmt,
+        original: &Stmt,
+        frame_name: Option<&str>,
+    ) {
         // Evaluating a decorator can raise on its own `@...` line; give every
         // decorator its own mapping (the statement mapping above only covers
         // the `def`/`class` header).
@@ -470,7 +481,10 @@ impl ParallelWalker<'_> {
                 );
             }
         }
+    }
 
+    /// Visit corresponding child suites and clause headers in emission order.
+    fn walk_nested_suites(&mut self, generated: &Stmt, original: &Stmt, frame_name: Option<&str>) {
         // Recurse into nested statement bodies even when the statement itself is
         // synthesized: wrapper-module init functions are synthesized `def`s whose
         // bodies contain original module statements.
@@ -855,10 +869,15 @@ fn encode_source_url_text(text: &str, encoded: &mut String) {
 ///
 /// Source Map consumers resolve these entries as URLs. Unix paths are walked
 /// byte-wise so invalid UTF-8 bytes can be represented losslessly as `%XX`;
-/// valid Unicode stays readable. Windows separators are normalized to `/`, and
-/// drive colons are escaped so an absolute path cannot be mistaken for a URL
-/// scheme. The injected runtime applies the inverse decoding before file I/O.
+/// valid Unicode stays readable. Absolute Windows paths use file URLs so
+/// verbatim drive and UNC prefixes cannot be mistaken for URL authorities.
 fn percent_encode_source(path: &std::path::Path) -> String {
+    if cfg!(windows)
+        && path.is_absolute()
+        && let Ok(url) = url::Url::from_file_path(path)
+    {
+        return url.into();
+    }
     let mut encoded = String::with_capacity(path.as_os_str().len());
     #[cfg(unix)]
     {

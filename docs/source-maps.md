@@ -232,6 +232,9 @@ Known limitations (documented in the README as well):
 - Under a hard out-of-memory condition where the interpreter cannot allocate at
   all, no pure-Python hook can run; the guarantee is non-interference (the
   default traceback still prints) rather than remapping.
+- NameError suggestions depend on the Python traceback formatter. Python 3.12
+  and later include suggestions in remapped tracebacks. Older interpreters
+  can show the error and original source line without a suggestion.
 - Mappings identify the original line only. Remapped frames omit PEP 657
   carets because rewriting names can shift columns. Unmapped frames keep
   Python's position indicators.
@@ -244,6 +247,12 @@ Known limitations (documented in the README as well):
   digest of the bytes it actually read, including for inline bundles that
   can change in place. The decoder stops interpreting mappings once it has
   the requested frames and finishes hashing the remaining chunks.
+- **Stacked bundles** associate map metadata with weak references to live
+  code objects. This distinguishes older functions from a rebuild at the
+  same path. When a traceback crosses builds, the runtime verifies an
+  explicit map override against each build and falls back to its own map.
+- **Windows source paths** use file URLs for absolute drive and network
+  locations. Relative paths use forward slashes.
 - **The runtime is a single class** (`_CriboSourceMapRuntime`); all collaborators
   (modules, previous hooks, state) live on the instance and the installed hooks
   are bound methods, so bundled user code rebinding any injected module-level

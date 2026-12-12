@@ -202,8 +202,13 @@ def _cribo_sm_import(
         # Application threads dispatch through the interpreter's threading
         # module. When that name is free, populate the public cache normally
         # even if a formatter dependency needs a private copy.
-        if name != "threading" and needs_private_import():
-            return load_private()
+        if name != "threading":
+            application = external.PathFinder.find_spec(name, saved_path)
+            if (
+                application is not None
+                and application.origin != resolve(name, filtered).origin
+            ) or needs_private_import():
+                return load_private()
         finders = _sys.meta_path
         finders.insert(0, finder)
         try:
@@ -280,11 +285,10 @@ class _CriboSourceMapRuntime(object):
         if bundle_file == "<stdin>":
             self._bundle_anchor = bundle_file
         else:
-            absolute_bundle = os_mod.path.abspath(bundle_file)
             try:
-                self._bundle_anchor = os_mod.path.realpath(absolute_bundle)
+                self._bundle_anchor = os_mod.path.realpath(bundle_file)
             except OSError:
-                self._bundle_anchor = absolute_bundle
+                self._bundle_anchor = os_mod.path.abspath(bundle_file)
         # SHA-256 of this build's map, baked into the executing code itself at
         # build time — immune to any on-disk replacement of the bundle, so a
         # redeployed bundle's map can never be applied to old in-memory code.
@@ -327,26 +331,76 @@ class _CriboSourceMapRuntime(object):
         self._default_excepthook = _sys.__excepthook__
         self._default_unraisablehook = _sys.__unraisablehook__
         self._default_threading_hook = getattr(threading_mod, "__excepthook__", None)
+        if self._default_threading_hook is None:
+            self._default_threading_hook = getattr(
+                _sys.modules.get("_thread"), "_excepthook", None
+            )
+        self._multi_bundle = False
+        self._ignore_override = False
         try:
             self._group_type = BaseExceptionGroup
         except NameError:  # Python < 3.11
             self._group_type = None
 
-    def install(self):
-        """Install the three hooks; the previous hooks stay chained.
-
-        Also joins the interpreter-wide runtime registry (stored on the
-        unshadowable `sys` module) so stacked bundles can merge each other's
-        mappings when a traceback crosses bundle boundaries.
-        """
-        registry = getattr(self._sys, "_cribo_sm_runtimes", None)
-        if not isinstance(registry, list):
-            registry = []
-            self._sys._cribo_sm_runtimes = registry
-        registry.append(self)
-        self._sys.excepthook = self.excepthook
-        self._sys.unraisablehook = self.unraisablehook
-        self._threading.excepthook = self.threading_hook
+    def install(self, frame):
+        """Associate this build with live code without retaining its globals."""
+        ref = self._sys.modules["_weakref"].ref
+        root = frame.f_code
+        code_type = type(root)
+        todo = [root]
+        codes = {}
+        while todo:
+            code = todo.pop()
+            codes[id(code)] = ref(code)
+            # Ignore helpers defined by the prologue itself.
+            for const in code.co_consts:
+                if (
+                    isinstance(const, code_type)
+                    and const.co_firstlineno > frame.f_lineno
+                ):
+                    todo.append(const)
+        metadata = (
+            self._mode,
+            self._bundle,
+            self._bundle_anchor,
+            self._expected_digest,
+            self._startup_cwd,
+        )
+        lock = self._sys.__dict__.setdefault(
+            "_cribo_sm_lock", self._sys.modules["_thread"].allocate_lock()
+        )
+        with lock:
+            registry = self._sys.__dict__.setdefault("_cribo_sm_runtimes", [])
+            if not isinstance(registry, list):
+                registry = []
+                self._sys._cribo_sm_runtimes = registry
+            registry[:] = [
+                item
+                for item in registry
+                if isinstance(item, tuple)
+                and any(weak() is not None for weak in item[0].values())
+            ]
+            registry.append((codes, metadata))
+            # The newest hook handles every live build. Retaining earlier
+            # bound methods here would also retain all their module globals.
+            for owner, attr, hook, kind in (
+                (self._sys, "excepthook", self.excepthook, "excepthook"),
+                (self._sys, "unraisablehook", self.unraisablehook, "unraisablehook"),
+                (self._threading, "excepthook", self.threading_hook, "threading_hook"),
+            ):
+                previous = getattr(owner, attr)
+                prev_attr = "_prev_" + kind
+                default_attr = "_default_" + kind
+                if type(previous) is type(hook):
+                    try:
+                        other = previous.__self__
+                        if getattr(other, "_cribo_sm_runtime_marker", False):
+                            previous = getattr(other, prev_attr)
+                            setattr(self, default_attr, getattr(other, default_attr))
+                    except BaseException:
+                        pass
+                setattr(self, prev_attr, previous)
+                setattr(owner, attr, hook)
 
     @classmethod
     def _bootstrap(cls, mode, expected_digest, *, _sm_import=_cribo_sm_import):
@@ -371,7 +425,7 @@ class _CriboSourceMapRuntime(object):
                 _sm_import("traceback", script),
                 _sm_import("hashlib", script),
             )
-            runtime.install()
+            runtime.install(runtime._sys._getframe(1))
         except BaseException:
             pass
 
@@ -398,7 +452,15 @@ class _CriboSourceMapRuntime(object):
             path = env
             if not self._os.path.isabs(path):
                 path = self._os.path.join(self._startup_cwd, path)
-            return (path, self._os.path.dirname(self._os.path.abspath(path)), False)
+            if not self._ignore_override:
+                if self._multi_bundle and self._expected_digest is None:
+                    return None
+                return (
+                    path,
+                    self._os.path.dirname(self._os.path.realpath(path)),
+                    self._multi_bundle,
+                )
+            env = "1"
         bundle = self._bundle_anchor
         if self._mode == "inline":
             if bundle == "<stdin>":
@@ -865,33 +927,27 @@ class _CriboSourceMapRuntime(object):
     # -- traceback collection and rendering ----------------------------------
 
     def _collect_needed(
-        self,
-        exc_value,
-        traceback_obj,
-        bundle_file,
-        *,
-        _set=set,
-        _id=id,
-        _getattr=getattr,
+        self, exc_value, traceback_obj, *, _set=set, _id=id, _getattr=getattr
     ):
-        """1-based lines of `bundle_file` referenced by the traceback chain."""
-        needed = _set()
-
-        def add(tb):
-            while tb is not None:
-                if tb.tb_frame.f_code.co_filename == bundle_file:
-                    needed.add(tb.tb_lineno)
-                tb = tb.tb_next
-
-        add(traceback_obj)
-        exc = exc_value
+        """Group traceback lines by their actual code objects, including causes."""
+        needed = {}
         seen = _set()
+        exc = exc_value
+        tb = traceback_obj
         while exc is not None and _id(exc) not in seen:
             seen.add(_id(exc))
-            add(_getattr(exc, "__traceback__", None))
+            while tb is not None:
+                code = tb.tb_frame.f_code
+                needed.setdefault(_id(code), (code, _set()))[1].add(tb.tb_lineno)
+                tb = tb.tb_next
             cause = _getattr(exc, "__cause__", None)
-            context = _getattr(exc, "__context__", None)
-            exc = cause if cause is not None else context
+            if cause is not None:
+                exc = cause
+            elif not _getattr(exc, "__suppress_context__", False):
+                exc = _getattr(exc, "__context__", None)
+            else:
+                break
+            tb = _getattr(exc, "__traceback__", None)
         return needed
 
     def _chain_has_group(
@@ -933,6 +989,10 @@ class _CriboSourceMapRuntime(object):
         _bex=BaseException,
     ):
         """Decode source URL bytes with filesystem-safe surrogate handling."""
+        if self._os.name == "nt" and text.startswith("file://"):
+            # file:///C:/... maps to a drive and file://server/share to UNC.
+            text = text[8:] if text.startswith("file:///") else text[5:]
+            text = text.replace("/", "\\")
         if "%" not in text:
             return text
         out = _bytearray()
@@ -981,18 +1041,19 @@ class _CriboSourceMapRuntime(object):
     def _write_frames(
         self,
         traceback_obj,
-        maps_by_file,
+        maps_by_code,
         write,
         limit,
         summaries,
         *,
         _bex=BaseException,
+        _id=id,
         _len=len,
     ):
         """Write remapped frame lines, collapsing repeated frames like CPython.
 
-        `maps_by_file` holds one (table, sources, names, map_dir) tuple per known
-        bundle file, so a traceback crossing several stacked cribo bundles
+        `maps_by_code` holds one (table, sources, names, map_dir) tuple per mapped
+        code object, so a traceback crossing several stacked cribo bundles
         remaps every frame. Only unmapped frames keep PEP 657 indicators:
         generated columns cannot be translated by line-only mappings.
         Consecutive identical frames
@@ -1051,7 +1112,7 @@ class _CriboSourceMapRuntime(object):
             lineno = traceback_obj.tb_lineno
             name = frame.f_code.co_name
             mapped_frame = False
-            bundle_map = maps_by_file.get(filename)
+            bundle_map = maps_by_code.get(_id(frame.f_code))
             if bundle_map is not None:
                 table, sources, names, map_dir = bundle_map
                 mapped = table.get(lineno)
@@ -1131,7 +1192,7 @@ class _CriboSourceMapRuntime(object):
         self,
         exc_value,
         traceback_obj,
-        maps_by_file,
+        maps_by_code,
         write,
         *,
         _getattr=getattr,
@@ -1204,7 +1265,7 @@ class _CriboSourceMapRuntime(object):
             if tb is not None and (limit is None or limit > 0):
                 summaries = _getattr(captured, "stack", None)
                 write("Traceback (most recent call last):\n")
-                self._write_frames(tb, maps_by_file, write, limit, summaries)
+                self._write_frames(tb, maps_by_code, write, limit, summaries)
             self._write_exception_only(exc, captured, write)
 
     def _try_render(
@@ -1230,50 +1291,36 @@ class _CriboSourceMapRuntime(object):
         try:
             if self._chain_has_group(exc_value):
                 return False
-            # Every stacked cribo runtime contributes mappings for its own
-            # bundle, so a traceback crossing several bundles remaps fully.
-            # When two runtimes share one filename spelling (e.g. both loaded
-            # as a relative "bundle.py" from different directories, or two
-            # builds loaded from the same replaced path), frames carrying that
-            # spelling are ambiguous. Anchor plus baked map digest identifies a
-            # build; conflicting identities decline rather than apply the wrong map.
-            identities_by_name = {}
-            for runtime in self._registered_runtimes():
-                bundle_file = _getattr(runtime, "_bundle", None)
-                anchor = _getattr(runtime, "_bundle_anchor", None)
-                digest = _getattr(runtime, "_expected_digest", None)
-                identities_by_name.setdefault(bundle_file, _set()).add((anchor, digest))
-            maps_by_file = {}
-            for runtime in self._registered_runtimes():
+            needed = self._collect_needed(exc_value, traceback_obj)
+            builds = []
+            for codes, metadata in self._sys._cribo_sm_runtimes[:]:
+                matches = [
+                    key
+                    for key, (code, _) in needed.items()
+                    if key in codes and codes[key]() is code
+                ]
+                if matches:
+                    builds.append((matches, metadata))
+            maps_by_code = {}
+            for matches, metadata in builds:
+                lines = _set()
+                for key in matches:
+                    lines.update(needed[key][1])
                 try:
-                    bundle_file = runtime._bundle
-                    if bundle_file in maps_by_file:
-                        continue
-                    if _len(identities_by_name.get(bundle_file, ())) > 1:
-                        continue  # ambiguous spelling: skip these frames
-                    needed = self._collect_needed(exc_value, traceback_obj, bundle_file)
-                    if not needed:
-                        continue
-                    loaded = None
-                    try:
-                        loaded = runtime._load(needed)
-                    except _bex:
-                        try:
-                            loaded = runtime._load_json_fallback(needed)
-                        except _bex:
-                            loaded = None
+                    loaded = self._load_build(metadata, lines, _len(builds) > 1)
                     if loaded and loaded[0]:
-                        maps_by_file[bundle_file] = loaded
+                        for key in matches:
+                            maps_by_code[key] = loaded
                 except _bex:
                     continue
-            if not maps_by_file:
+            if not maps_by_code:
                 return False
             # Buffer the rendering so a mid-render failure produces no partial
             # output before the previous hook prints the standard traceback.
             parts = []
             if prefix:
                 parts.append(prefix)
-            self._render(exc_value, traceback_obj, maps_by_file, parts.append)
+            self._render(exc_value, traceback_obj, maps_by_code, parts.append)
             stderr = self._sys.stderr
             stderr.write("".join(parts))
             try:
@@ -1286,83 +1333,36 @@ class _CriboSourceMapRuntime(object):
         finally:
             self._local.in_hook = False
 
-    def _registered_runtimes(
-        self, *, _getattr=getattr, _isinstance=isinstance, _list=list
-    ):
-        """All installed cribo runtimes in this interpreter, self included.
+    def _load_build(self, metadata, lines, multiple, *, _bex=BaseException):
+        """Read a build using its saved location and the active hook's decoder."""
+        cls = self.__class__
+        reader = cls.__new__(cls)
+        reader.__dict__.update(self.__dict__)
+        (
+            reader._mode,
+            reader._bundle,
+            reader._bundle_anchor,
+            reader._expected_digest,
+            reader._startup_cwd,
+        ) = metadata
+        reader._multi_bundle = multiple
+        for ignore in (False, True):
+            reader._ignore_override = ignore
+            try:
+                loaded = reader._load(lines)
+            except _bex:
+                try:
+                    loaded = reader._load_json_fallback(lines)
+                except _bex:
+                    loaded = None
+            if loaded or not multiple:
+                return loaded
+        return None
 
-        The registry lives on the (unshadowable) `sys` module so stacked
-        bundles can find each other's mappings.
-        """
-        registry = _getattr(self._sys, "_cribo_sm_runtimes", None)
-        runtimes = []
-        if _isinstance(registry, _list):
-            for runtime in registry:
-                if _getattr(runtime, "_cribo_sm_runtime_marker", False):
-                    runtimes.append(runtime)
-        if self not in runtimes:
-            runtimes.append(self)
-        return runtimes
-
-    def _notify_custom_hook(
-        self,
-        prev,
-        default,
-        call,
-        prev_attr,
-        default_attr,
-        *,
-        _bex=BaseException,
-        _getattr=getattr,
-        _set=set,
-        _id=id,
-    ):
-        """Invoke a chained hook after a successful remap when it is custom.
-
-        A successful remap replaces the *default* printer, but preinstalled
-        custom hooks (error reporters, sitecustomize) must still observe the
-        exception; their own output is theirs to manage. Earlier cribo
-        runtimes in the chain are traversed (via their own captured
-        predecessor, named by `prev_attr`) rather than invoked, so a custom
-        hook installed before any bundle still gets notified while the default
-        printer is never reached (which would duplicate the traceback). Each
-        traversed runtime's own captured default (named by `default_attr`) is
-        collected along the way: an earlier runtime may have snapshotted a
-        different default object than this one (e.g. after someone swapped
-        `sys.__excepthook__` between bundle imports), and a chain ending on
-        *any* of those defaults must invoke nothing — every default is a
-        traceback printer, and the remap already printed. Cycle detection
-        guards the traversal, and a chain that still ends on a cribo hook
-        likewise invokes nothing (its registry-aware renderer would print the
-        traceback a second time). When the interpreter default is unavailable
-        for comparison (e.g. `threading.__excepthook__` before Python 3.10) no
-        notification happens — better to skip a custom hook than to
-        double-print via the default one.
-        """
-        defaults = [default]
-        seen = _set()
-        while prev is not None and _id(prev) not in seen:
-            seen.add(_id(prev))
-            bound_to = _getattr(prev, "__self__", None)
-            if bound_to is not None and _getattr(
-                bound_to, "_cribo_sm_runtime_marker", False
-            ):
-                other_default = _getattr(bound_to, default_attr, None)
-                if other_default is not None:
-                    defaults.append(other_default)
-                prev = _getattr(bound_to, prev_attr, None)
-                continue
-            break
-        bound_to = _getattr(prev, "__self__", None)
-        if bound_to is not None and _getattr(
-            bound_to, "_cribo_sm_runtime_marker", False
-        ):
+    def _notify_custom_hook(self, prev, default, call, *, _bex=BaseException):
+        """Notify custom reporters without inspecting arbitrary callables."""
+        if prev is None or prev is default:
             return
-        if default is None or prev is None:
-            return
-        for known_default in defaults:
-            if prev is known_default:
-                return
         try:
             call(prev)
         except _bex:
@@ -1376,8 +1376,6 @@ class _CriboSourceMapRuntime(object):
                 self._prev_excepthook,
                 self._default_excepthook,
                 lambda hook: hook(exc_type, exc_value, traceback_obj),
-                "_prev_excepthook",
-                "_default_excepthook",
             )
             return
         self._prev_excepthook(exc_type, exc_value, traceback_obj)
@@ -1398,8 +1396,6 @@ class _CriboSourceMapRuntime(object):
                 self._prev_threading_hook,
                 self._default_threading_hook,
                 lambda hook: hook(args),
-                "_prev_threading_hook",
-                "_default_threading_hook",
             )
             return
         self._prev_threading_hook(args)
@@ -1415,8 +1411,6 @@ class _CriboSourceMapRuntime(object):
                 self._prev_unraisablehook,
                 self._default_unraisablehook,
                 lambda hook: hook(unraisable),
-                "_prev_unraisablehook",
-                "_default_unraisablehook",
             )
             return
         self._prev_unraisablehook(unraisable)

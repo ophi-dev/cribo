@@ -43,6 +43,7 @@ serde                = { workspace = true }
 serde_json           = { workspace = true }
 sha2                 = "0.11"
 toml                 = { workspace = true }
+url                  = "2.5"
 
 # Binary target only - no library for Python bindings following Ruff's pattern
 [[bin]]

@@ -32,6 +32,8 @@ fn run_cribo(args: &[&str], virtualenv: Option<&Path>) -> (String, String, i32) 
     let mut command = Command::new(cribo_exe);
     command
         .args(args)
+        .env_remove("CRIBO_SOURCEMAP")
+        .env_remove("CRIBO_SOURCES_CONTENT")
         .env("RUST_LOG", "off")
         .env("CARGO_TERM_COLOR", "never")
         .env("NO_COLOR", "1");

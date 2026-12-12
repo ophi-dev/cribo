@@ -2,15 +2,15 @@
 source: crates/cribo/tests/test_bundling_snapshots.rs
 input_file: crates/cribo/tests/fixtures/sourcemap_basic/main.py
 ---
-bundle:1119 `def add(a, b):` -> calculator.py:1
-bundle:1120 `result = a + b` -> calculator.py:2
-bundle:1121 `return result` -> calculator.py:3
-bundle:1123 `def multiply(a, b):` -> calculator.py:6
-bundle:1124 `result = a * b` -> calculator.py:7
-bundle:1125 `return result` -> calculator.py:8
-bundle:1130 `def describe(name, value):` -> utils.py:1
-bundle:1131 `return f"{name} = {value}"` -> utils.py:2
-bundle:1137 `total = add(2, 3)` -> main.py:4
-bundle:1138 `product = multiply(total, 4)` -> main.py:5
-bundle:1139 `print(describe("total", total))` -> main.py:6
-bundle:1140 `print(describe("product", product))` -> main.py:7
+bundle:1138 `def add(a, b):` -> calculator.py:1
+bundle:1139 `result = a + b` -> calculator.py:2
+bundle:1140 `return result` -> calculator.py:3
+bundle:1142 `def multiply(a, b):` -> calculator.py:6
+bundle:1143 `result = a * b` -> calculator.py:7
+bundle:1144 `return result` -> calculator.py:8
+bundle:1149 `def describe(name, value):` -> utils.py:1
+bundle:1150 `return f"{name} = {value}"` -> utils.py:2
+bundle:1156 `total = add(2, 3)` -> main.py:4
+bundle:1157 `product = multiply(total, 4)` -> main.py:5
+bundle:1158 `print(describe("total", total))` -> main.py:6
+bundle:1159 `print(describe("product", product))` -> main.py:7

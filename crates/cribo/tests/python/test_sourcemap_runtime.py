@@ -282,38 +282,29 @@ def test_env_path_wins_for_every_mode(rt):
 
 
 def test_digest_verification_errors_fail_closed(rt):
+    attempts = []
+
     class BrokenHashlib:
         @staticmethod
         def sha256():
+            attempts.append(True)
             raise RuntimeError("hashing unavailable")
 
     with tempfile.TemporaryDirectory() as directory:
-        bundle = os.path.join(directory, "bundle.py")
-        with open(bundle, "w", encoding="utf-8") as handle:
-            handle.write("raise RuntimeError('boom')\n")
-        with open(bundle + ".map", "w", encoding="utf-8") as handle:
+        path = os.path.join(directory, "bundle.py.map")
+        with open(path, "w", encoding="utf-8") as handle:
             handle.write('{"sources":["a.py"],"mappings":"AAAA"}')
-
-        previous = (
-            rt._mode,
-            rt._bundle_anchor,
-            rt._expected_digest,
-            rt._hashlib,
-        )
+        previous = rt._map_location, rt._expected_digest, rt._hashlib
         try:
-            rt._mode = "linked"
-            rt._bundle_anchor = bundle
+            rt._map_location = lambda: (path, directory, True)
             rt._expected_digest = "0" * 64
             rt._hashlib = BrokenHashlib()
             assert rt._load({1}) is None
+            assert len(attempts) == 1
             assert rt._load_json_fallback({1}) is None
+            assert len(attempts) == 2
         finally:
-            (
-                rt._mode,
-                rt._bundle_anchor,
-                rt._expected_digest,
-                rt._hashlib,
-            ) = previous
+            rt._map_location, rt._expected_digest, rt._hashlib = previous
 
 
 def test_percent_decode_restores_non_utf8_unix_paths(rt):
@@ -369,13 +360,17 @@ def test_inline_rewrite_between_passes_never_uses_unverified_bytes(rt):
     try:
         rt._map_location = lambda: (None, ".", True)
         rt._expected_digest = hashlib.sha256(original).hexdigest()
-        for load in (rt._load, rt._load_json_fallback):
-            reads = iter([original, replacement, replacement, replacement])
-            rt._inline_chunks = lambda handle: iter([next(reads)])
-            result = load({1}, _open=lambda *args: open(os.devnull, "rb"))
-            if result is not None:
-                table, sources, _, _ = result
-                assert sources == {0: "original.py"} and table[1][1] == 1, result
+
+        def open_bundle(*args):
+            return open(os.devnull, "rb")
+
+        reads = iter([original, replacement])
+        rt._inline_chunks = lambda handle: iter([next(reads)])
+        assert rt._load({1}, _open=open_bundle) is None
+        rt._inline_chunks = lambda handle: iter([original])
+        assert rt._load_json_fallback({1}, _open=open_bundle)[1] == {0: "original.py"}
+        rt._inline_chunks = lambda handle: iter([replacement])
+        assert rt._load_json_fallback({1}, _open=open_bundle) is None
     finally:
         rt._inline_chunks, rt._map_location, rt._expected_digest = previous
 
@@ -409,7 +404,70 @@ def test_chain_formats_each_exception_once(rt):
     assert sorted(calls) == list(range(40)), len(calls)
 
 
+def test_private_formatter_does_not_claim_project_name(rt):
+    with tempfile.TemporaryDirectory() as directory:
+        with open(
+            os.path.join(directory, "traceback.py"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write("PROJECT_MODULE = True\n")
+        original = sys.modules.pop("traceback", None)
+        sys.path.insert(0, directory)
+        try:
+            formatter = rt._import("traceback", os.path.join(directory, "app.py"))
+            assert formatter.format_exception_only(ValueError, ValueError("boom"))
+            assert "traceback" not in sys.modules
+            assert __import__("traceback").PROJECT_MODULE
+        finally:
+            sys.path.pop(0)
+            sys.modules.pop("traceback", None)
+            if original is not None:
+                sys.modules["traceback"] = original
+
+
+def test_reporter_with_raising_attributes(rt):
+    class Reporter:
+        @property
+        def __self__(self):
+            raise RuntimeError("do not inspect")
+
+        def __call__(self):
+            calls.append(True)
+
+    calls = []
+    rt._notify_custom_hook(Reporter(), object(), lambda hook: hook())
+    assert calls == [True]
+
+
+def test_windows_source_urls(rt):
+    import types
+
+    previous = rt._os
+    try:
+        rt._os = types.SimpleNamespace(name="nt")
+        assert rt._percent_decode("file:///C:/test%20dir/a.py") == r"C:\test dir\a.py"
+        assert rt._percent_decode("file://server/share/a.py") == r"\\server\share\a.py"
+    finally:
+        rt._os = previous
+
+
+def test_realpath_precedes_parent_normalization(rt):
+    if os.name != "posix":
+        return
+    with tempfile.TemporaryDirectory() as base:
+        os.makedirs(os.path.join(base, "dest", "sub"))
+        os.symlink(os.path.join(base, "dest", "sub"), os.path.join(base, "link"))
+        alias = os.path.join(base, "link", "..", "bundle.py")
+        runtime = type(rt)(
+            "linked", alias, "", os, rt._binascii, threading, rt._traceback, rt._hashlib
+        )
+        assert runtime._bundle_anchor == os.path.join(
+            os.path.realpath(base), "dest", "bundle.py"
+        )
+
+
 def main():
+    if not __debug__:
+        raise RuntimeError("runtime tests require enabled assertions")
     runtime_path = sys.argv[1]
     rt = load_runtime(runtime_path)
     tests = sorted(

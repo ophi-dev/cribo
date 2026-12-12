@@ -47,6 +47,8 @@ fn write_test_distribution(
 fn cribo_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cribo"));
     command
+        .env_remove("CRIBO_SOURCEMAP")
+        .env_remove("CRIBO_SOURCES_CONTENT")
         .env("RUST_LOG", "off")
         .env("CARGO_TERM_COLOR", "never")
         .env("NO_COLOR", "1");

@@ -80,6 +80,7 @@ fn assert_map_covers_helper(map_json: &str, bundle_file: &str) {
     assert!(map.get_tokens().count() > 0, "map must contain mappings");
 }
 
+/// Linked delivery publishes a sibling map and references its basename.
 #[test]
 fn linked_mode_writes_map_and_comment() {
     let dir = fixture_project();
@@ -107,6 +108,7 @@ fn linked_mode_writes_map_and_comment() {
     assert!(map_json.contains("sourcesContent"));
 }
 
+/// The bare flag selects linked delivery for a file output.
 #[test]
 fn bare_sourcemap_flag_defaults_to_linked() {
     let dir = fixture_project();
@@ -124,6 +126,7 @@ fn bare_sourcemap_flag_defaults_to_linked() {
     assert!(bundle.contains("# sourceMappingURL=bundle.py.map"));
 }
 
+/// External delivery publishes a map without advertising it.
 #[test]
 fn external_mode_writes_map_without_comment() {
     let dir = fixture_project();
@@ -148,6 +151,7 @@ fn external_mode_writes_map_without_comment() {
     assert_map_covers_helper(&map_json, "bundle.py");
 }
 
+/// Inline delivery embeds the map and omits source content by default.
 #[test]
 fn inline_mode_embeds_map_and_writes_no_file() {
     let dir = fixture_project();
@@ -172,6 +176,7 @@ fn inline_mode_embeds_map_and_writes_no_file() {
     assert!(!map_json.contains("sourcesContent"));
 }
 
+/// Redirectable stdout bundles must resolve both original files independently of location.
 #[test]
 fn stdout_with_bare_sourcemap_selects_inline() {
     let dir = fixture_project();
@@ -182,14 +187,30 @@ fn stdout_with_bare_sourcemap_selects_inline() {
     // A stdout bundle can be redirected anywhere, so its map has no anchor
     // directory: source paths must stay absolute.
     let map = parse_map(&map_json);
-    assert!(
-        map.get_sources()
-            .all(|source| Path::new(source).is_absolute()),
-        "stdout maps must carry absolute source paths: {:?}",
-        map.get_sources().collect::<Vec<_>>()
-    );
+    let mut actual = map
+        .get_sources()
+        .map(|source| {
+            let uri = if cfg!(windows) {
+                assert!(source.starts_with("file://"), "{source}");
+                source.to_owned()
+            } else {
+                format!("file://{source}")
+            };
+            url::Url::parse(&uri)
+                .expect("valid file URL")
+                .to_file_path()
+                .expect("local source")
+                .canonicalize()
+                .expect("existing source")
+        })
+        .collect::<Vec<_>>();
+    actual.sort();
+    let expected = ["helper.py", "main.py"]
+        .map(|file| dir.path().join(file).canonicalize().expect("fixture path"));
+    assert_eq!(actual, expected);
 }
 
+/// Linked delivery requires an output path for the map.
 #[test]
 fn stdout_with_linked_sourcemap_errors() {
     let dir = fixture_project();
@@ -206,6 +227,7 @@ fn stdout_with_linked_sourcemap_errors() {
     );
 }
 
+/// External delivery cannot place a map beside stdout.
 #[test]
 fn stdout_with_external_sourcemap_errors() {
     let dir = fixture_project();
@@ -219,6 +241,7 @@ fn stdout_with_external_sourcemap_errors() {
     assert!(stderr.contains("--sourcemap=inline"));
 }
 
+/// Ordinary bundles omit the runtime and map artifacts.
 #[test]
 fn no_sourcemap_by_default() {
     let dir = fixture_project();
@@ -235,6 +258,7 @@ fn no_sourcemap_by_default() {
     assert!(!bundle.contains("sourceMappingURL"));
 }
 
+/// A project configuration can select the delivery mode.
 #[test]
 fn config_file_sourcemap_key_is_honored() {
     let dir = fixture_project();
@@ -304,6 +328,7 @@ fn linked_map_lands_next_to_nested_output() {
     );
 }
 
+/// Explicit source inclusion overrides the inline default.
 #[test]
 fn sources_content_can_be_forced_on_for_inline() {
     let dir = fixture_project();
@@ -332,6 +357,7 @@ fn sources_content_can_be_forced_on_for_inline() {
     );
 }
 
+/// Explicit source exclusion overrides the linked default.
 #[test]
 fn sources_content_can_be_forced_off_for_linked() {
     let dir = fixture_project();
@@ -352,6 +378,7 @@ fn sources_content_can_be_forced_off_for_linked() {
     );
 }
 
+/// Configuration controls embedding independently of map delivery.
 #[test]
 fn config_file_sources_content_key_is_honored() {
     let dir = fixture_project();
@@ -408,7 +435,9 @@ fn run_python(bundle: &Path, envs: &[(&str, &str)]) -> (bool, String, String) {
     let mut command = Command::new(common::get_python_executable());
     command.arg(bundle);
     // The env-gating tests require a clean slate; an explicit entry below wins.
-    command.env_remove("CRIBO_SOURCE_MAPS");
+    command
+        .env_remove("CRIBO_SOURCE_MAPS")
+        .env_remove("PYTHONNODEBUGRANGES");
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -422,13 +451,19 @@ fn run_python(bundle: &Path, envs: &[(&str, &str)]) -> (bool, String, String) {
 
 /// Whether the selected test interpreter is at least Python 3.`minor`.
 fn python_at_least(minor: u8) -> bool {
-    Command::new(common::get_python_executable())
+    let output = Command::new(common::get_python_executable())
         .args([
             "-c",
-            &format!("import sys; raise SystemExit(0 if sys.version_info >= (3, {minor}) else 1)"),
+            &format!("import sys; print(int(sys.version_info >= (3, {minor})))"),
         ])
-        .status()
-        .is_ok_and(|status| status.success())
+        .output()
+        .expect("launch Python version probe");
+    assert!(output.status.success(), "Python probe failed: {output:?}");
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "1" => true,
+        "0" => false,
+        unexpected => panic!("unexpected Python version probe response: {unexpected}"),
+    }
 }
 
 /// Assert stderr shows the remapped traceback pointing at original files.
@@ -469,6 +504,7 @@ fn assert_standard_traceback(stderr: &str) {
     );
 }
 
+/// An uncaught exception uses original paths and lines from the linked map.
 #[test]
 fn runtime_remaps_linked_crash() {
     let dir = crash_project();
@@ -478,6 +514,7 @@ fn runtime_remaps_linked_crash() {
     assert_remapped(&stderr);
 }
 
+/// Missing sibling maps leave the standard traceback intact.
 #[test]
 fn runtime_disabled_when_linked_map_missing() {
     let dir = crash_project();
@@ -488,6 +525,7 @@ fn runtime_disabled_when_linked_map_missing() {
     assert_standard_traceback(&stderr);
 }
 
+/// Inline maps remap exceptions without external files.
 #[test]
 fn runtime_remaps_inline_crash() {
     let dir = crash_project();
@@ -497,6 +535,7 @@ fn runtime_remaps_inline_crash() {
     assert_remapped(&stderr);
 }
 
+/// The environment switch can disable automatic remapping.
 #[test]
 fn runtime_kill_switch_disables_remapping() {
     let dir = crash_project();
@@ -506,6 +545,7 @@ fn runtime_kill_switch_disables_remapping() {
     assert_standard_traceback(&stderr);
 }
 
+/// External mode activates only with an explicit override or opt-in.
 #[test]
 fn runtime_external_mode_is_env_gated() {
     let dir = crash_project();
@@ -561,6 +601,8 @@ fn python_runtime_unit_tests() {
     let output = Command::new(common::get_python_executable())
         .arg(&script)
         .arg(&runtime_path)
+        .env_remove("PYTHONOPTIMIZE")
+        .env_remove("CRIBO_SOURCE_MAPS")
         .output()
         .expect("run python unit tests");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -582,6 +624,7 @@ fn python_runtime_unit_tests() {
 // Full hook coverage, duress conditions, and laziness
 // ---------------------------------------------------------------------------
 
+/// Worker crashes use the public threading hook even with shadowed dependencies.
 #[test]
 fn runtime_remaps_thread_crash() {
     let dir = make_project(&[
@@ -638,6 +681,7 @@ assert sys.modules['re'] is re
     assert!(stderr.contains("helper.py\", line 5, in inner"), "{stderr}");
 }
 
+/// Exceptions during finalization retain their context and original source locations.
 #[test]
 fn runtime_remaps_unraisable_error() {
     let dir = make_project(&[
@@ -665,6 +709,7 @@ fn runtime_remaps_unraisable_error() {
     );
 }
 
+/// Deep recursive crashes collapse repeated frames while retaining source locations.
 #[test]
 fn runtime_survives_recursion_error() {
     let dir = make_project(&[
@@ -744,6 +789,7 @@ fn runtime_remaps_memory_error() {
     assert!(!stderr.contains("Error in sys.excepthook"), "{stderr}");
 }
 
+/// Descriptor exhaustion leaves the original failure visible.
 #[cfg(unix)]
 #[test]
 fn runtime_falls_back_cleanly_on_fd_exhaustion() {
@@ -783,6 +829,7 @@ fn runtime_falls_back_cleanly_on_fd_exhaustion() {
     );
 }
 
+/// Successful execution must tolerate an unreadable or broken map.
 #[test]
 fn runtime_tolerates_broken_map_on_happy_path() {
     let dir = fixture_project(); // non-throwing project
@@ -823,6 +870,7 @@ fn runtime_tolerates_broken_map_on_happy_path() {
 // Precedence, environment configuration, and hook-chaining behavior
 // ---------------------------------------------------------------------------
 
+/// Explicit CLI delivery takes precedence over project configuration.
 #[test]
 fn cli_sourcemap_flag_overrides_config_file() {
     let dir = fixture_project();
@@ -845,6 +893,7 @@ fn cli_sourcemap_flag_overrides_config_file() {
     );
 }
 
+/// Environment settings can enable maps and control embedded content.
 #[test]
 fn env_var_enables_sourcemap_generation() {
     let dir = fixture_project();
@@ -874,10 +923,17 @@ fn env_var_enables_sourcemap_generation() {
     );
 }
 
+/// Invalid overrides emit warnings and preserve known configuration values.
 #[test]
 fn invalid_sourcemap_env_values_warn_and_are_ignored() {
     let dir = fixture_project();
     let out = dir.path().join("bundle.py");
+    let config = dir.path().join("cribo.toml");
+    fs::write(
+        &config,
+        "sourcemap = \"external\"\nsources-content = false\n",
+    )
+    .expect("write baseline");
     let output = cribo_command()
         .args([
             "--entry",
@@ -885,6 +941,9 @@ fn invalid_sourcemap_env_values_warn_and_are_ignored() {
             "--output",
             &out.to_string_lossy(),
         ])
+        .arg("--config")
+        .arg(config)
+        .env("RUST_LOG", "warn")
         .env("CRIBO_SOURCEMAP", "lnked")
         .env("CRIBO_SOURCES_CONTENT", "sometimes")
         .output()
@@ -899,12 +958,17 @@ fn invalid_sourcemap_env_values_warn_and_are_ignored() {
         stderr.contains("Ignoring CRIBO_SOURCES_CONTENT='sometimes'"),
         "invalid sources-content value must be reported: {stderr}"
     );
+    let map =
+        fs::read_to_string(dir.path().join("bundle.py.map")).expect("configured external map");
+    assert!(!map.contains("sourcesContent"));
     assert!(
-        !dir.path().join("bundle.py.map").exists(),
-        "invalid environment values must leave source maps disabled"
+        !fs::read_to_string(out)
+            .expect("bundle")
+            .contains("# sourceMappingURL=bundle.py.map")
     );
 }
 
+/// A worker exiting via `SystemExit` should remain silent.
 #[test]
 fn runtime_keeps_thread_sys_exit_silent() {
     let dir = make_project(&[
@@ -936,6 +1000,7 @@ fn runtime_keeps_thread_sys_exit_silent() {
     );
 }
 
+/// Remapping must still notify the exception reporter installed by the host.
 #[test]
 fn runtime_notifies_preinstalled_custom_excepthook() {
     // A custom excepthook installed before the bundle's prologue (via
@@ -969,6 +1034,7 @@ fn runtime_notifies_preinstalled_custom_excepthook() {
 // Second review round: shadowing, docstring, tracebacklimit, notes, handlers
 // ---------------------------------------------------------------------------
 
+/// An adjacent threading module cannot prevent runtime startup.
 #[test]
 fn runtime_survives_shadowing_threading_module() {
     // A project file named threading.py next to the bundle must not be able
@@ -990,6 +1056,7 @@ fn runtime_survives_shadowing_threading_module() {
     assert_remapped(&stderr);
 }
 
+/// Injecting the runtime preserves the entry module docstring.
 #[test]
 fn bundle_docstring_survives_runtime_injection() {
     let dir = make_project(&[
@@ -1013,6 +1080,7 @@ fn bundle_docstring_survives_runtime_injection() {
     );
 }
 
+/// Remapped frames respect the interpreter traceback limit.
 #[test]
 fn runtime_honors_tracebacklimit() {
     let dir = make_project(&[
@@ -1043,6 +1111,7 @@ fn runtime_honors_tracebacklimit() {
     );
 }
 
+/// Exception notes follow the remapped traceback.
 #[test]
 fn runtime_renders_exception_notes() {
     if !python_at_least(11) {
@@ -1069,6 +1138,7 @@ fn runtime_renders_exception_notes() {
     );
 }
 
+/// Conditional branches and exception handlers map their own headers.
 #[test]
 fn map_covers_elif_and_except_headers() {
     let dir = make_project(&[
@@ -1120,11 +1190,9 @@ fn map_covers_elif_and_except_headers() {
 // Third review round: specialized formatting, long chains, header coverage
 // ---------------------------------------------------------------------------
 
+/// Keep name suggestions on interpreters whose traceback formatter provides them.
 #[test]
 fn runtime_keeps_name_error_suggestions() {
-    if !python_at_least(10) {
-        return;
-    }
     let dir = make_project(&[
         ("main.py", "from helper import go\n\ngo()\n"),
         (
@@ -1140,12 +1208,15 @@ fn runtime_keeps_name_error_suggestions() {
         "traceback must be remapped: {stderr}"
     );
     assert!(stderr.contains("NameError"), "{stderr}");
-    assert!(
-        stderr.contains("Did you mean"),
-        "interpreter suggestions must survive remapped rendering: {stderr}"
-    );
+    if python_at_least(12) {
+        assert!(
+            stderr.contains("Did you mean"),
+            "Python suggestions must survive remapping: {stderr}"
+        );
+    }
 }
 
+/// Long exception chains retain the original cause and the outer error.
 #[test]
 fn runtime_renders_long_exception_chains_fully() {
     // 20 chained causes exceed the previous traversal cap; the innermost
@@ -1175,6 +1246,7 @@ fn runtime_renders_long_exception_chains_fully() {
     );
 }
 
+/// Pattern guards and decorators retain separate source locations.
 #[test]
 fn map_covers_match_case_headers_and_decorators() {
     let dir = make_project(&[
@@ -1227,6 +1299,7 @@ fn map_covers_match_case_headers_and_decorators() {
     }
 }
 
+/// User assignments to builtins must not disable the runtime.
 #[test]
 fn runtime_survives_shadowed_builtins() {
     // Entry code that rebinds common builtins at module level must not break
@@ -1338,6 +1411,7 @@ fn stacked_runtimes_do_not_duplicate_tracebacks() {
     );
 }
 
+/// A suppressed exception group does not suppress ordinary traceback remapping.
 #[test]
 fn runtime_remaps_when_group_is_suppressed() {
     if !python_at_least(11) {
@@ -1372,6 +1446,7 @@ fn runtime_remaps_when_group_is_suppressed() {
     );
 }
 
+/// A linked map from another build must be rejected.
 #[test]
 fn runtime_rejects_mismatched_sibling_map() {
     // Linked bundles embed a SHA-256 of their map; a sibling map from a
@@ -1405,6 +1480,7 @@ fn runtime_rejects_mismatched_sibling_map() {
     assert_standard_traceback(&stderr);
 }
 
+/// Delimiters and newlines must stay inside one relative URL.
 #[cfg(unix)]
 #[test]
 fn linked_comment_escapes_control_characters_in_names() {
@@ -1431,6 +1507,7 @@ fn linked_comment_escapes_control_characters_in_names() {
     assert!(stdout.contains("hello world"));
 }
 
+/// Unicode map names retain their spelling in the link.
 #[test]
 fn linked_comment_preserves_unicode_names() {
     // Non-ASCII characters in the output name must pass through verbatim
@@ -1456,6 +1533,7 @@ fn linked_comment_preserves_unicode_names() {
     assert!(stdout.contains("hello world"));
 }
 
+/// Opting into external maps still requires a matching digest.
 #[test]
 fn external_mode_rejects_mismatched_sibling_map() {
     // External mode embeds the same digest as linked mode; CRIBO_SOURCE_MAPS=1
@@ -1487,6 +1565,7 @@ fn external_mode_rejects_mismatched_sibling_map() {
     assert_standard_traceback(&stderr);
 }
 
+/// A map override for one bundle cannot redirect another bundle's frames.
 #[test]
 fn stacked_runtimes_merge_maps_across_bundles() {
     // A traceback crossing two source-mapped bundles (the crashing bundle
@@ -1561,8 +1640,22 @@ fn stacked_runtimes_merge_maps_across_bundles() {
         "the earlier bundle's frame must be remapped through the shared registry: {stderr}"
     );
     assert!(stderr.contains("cross-bundle kaboom"));
+    let override_map = caller.path().join("bundle.py.map");
+    let (_, _, stderr) = run_python(
+        &driver,
+        &[("CRIBO_SOURCE_MAPS", &override_map.to_string_lossy())],
+    );
+    assert!(
+        stderr.contains("helper.py\", line 2, in provider_boom"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("main.py\", line 2, in <module>"),
+        "{stderr}"
+    );
 }
 
+/// A running bundle must reject a replacement build's map.
 #[test]
 fn runtime_refuses_map_after_bundle_replacement() {
     // A bundle rebuilt at the same path while an old instance is running must
@@ -1642,6 +1735,7 @@ finally:
     assert_remapped(&stderr);
 }
 
+/// A driver invoking `runpy` may have a different import path from the bundle.
 #[test]
 fn runtime_survives_shadowed_threading_under_runpy() {
     // Under runpy, sys.path[0] is the DRIVER's directory; the bundle's own
@@ -1684,6 +1778,7 @@ fn runtime_survives_shadowed_threading_under_runpy() {
     );
 }
 
+/// A custom reporter stays reachable through multiple bundle installations.
 #[test]
 fn stacked_runtimes_still_notify_preinstalled_custom_hook() {
     // A custom hook installed before ANY bundle must still observe exceptions
@@ -1742,6 +1837,7 @@ fn stacked_runtimes_still_notify_preinstalled_custom_hook() {
     );
 }
 
+/// Statements inside multiline formatted strings preserve their source lines.
 #[test]
 fn runtime_remaps_raise_inside_multiline_fstring() {
     // ruff's generator emits multiline f-strings on a single physical line
@@ -1768,6 +1864,7 @@ fn runtime_remaps_raise_inside_multiline_fstring() {
     );
 }
 
+/// Reserved URL bytes round-trip through the source table and traceback.
 #[test]
 fn sources_with_url_delimiters_are_encoded_and_decoded() {
     // '#' in a directory name would be read as a URL fragment by map
@@ -1815,6 +1912,7 @@ fn sources_with_url_delimiters_are_encoded_and_decoded() {
     );
 }
 
+/// Digest substitution must leave user strings untouched.
 #[test]
 fn digest_placeholder_in_user_code_is_left_untouched() {
     // Only the prologue's own placeholder receives the digest; a user string
@@ -1861,6 +1959,7 @@ fn digest_placeholder_in_user_code_is_left_untouched() {
     assert!(stderr.contains("raise ValueError(\"kaboom\")"), "{stderr}");
 }
 
+/// The linked URL preserves arbitrary Unix filename bytes.
 #[cfg(target_os = "linux")]
 #[test]
 fn linked_comment_encodes_non_utf8_names() {
@@ -1903,6 +2002,7 @@ fn linked_comment_encodes_non_utf8_names() {
     assert!(stdout.contains("hello world"));
 }
 
+/// Runtime injection removes helper names before application code starts.
 #[test]
 fn bundle_namespace_is_clean_of_runtime_helpers() {
     // The prologue must leave no helper names behind: user code and
@@ -1928,6 +2028,7 @@ fn bundle_namespace_is_clean_of_runtime_helpers() {
     );
 }
 
+/// Decorated class headers map without requiring a base class list.
 #[test]
 fn map_covers_decorated_class_without_argument_list() {
     // `class Widget:` has no base-class list to fall back on, and the inliner
@@ -1979,6 +2080,7 @@ fn map_covers_decorated_class_without_argument_list() {
     }
 }
 
+/// Truncation preserves column indicators on retained external frames when supported.
 #[test]
 fn truncated_traceback_keeps_pep657_on_unmapped_frames() {
     // With a positive sys.tracebacklimit the runtime keeps the LAST n frames
@@ -2022,10 +2124,12 @@ fn truncated_traceback_keeps_pep657_on_unmapped_frames() {
     );
     // The caret line proves the frame came from the standard summaries (the
     // plain fallback prints only the file line and source text).
-    assert!(
-        stderr.contains('^'),
-        "the unmapped frame must keep its PEP 657 carets: {stderr}"
-    );
+    if python_at_least(11) {
+        assert!(
+            stderr.contains('^'),
+            "the unmapped frame must keep its PEP 657 carets: {stderr}"
+        );
+    }
 }
 
 /// Inspect the loader directly to catch lock inversion without hanging the test.
@@ -2060,6 +2164,7 @@ runpy.run_path({bundle:?})
     assert_remapped(&stderr);
 }
 
+/// Local dependencies of formatter modules must not execute during startup.
 #[test]
 fn bootstrap_survives_shadowed_transitive_stdlib_imports() {
     // The runtime's own imports resolve through a filtered path snapshot, but
@@ -2084,6 +2189,7 @@ fn bootstrap_survives_shadowed_transitive_stdlib_imports() {
     assert_remapped(&stderr);
 }
 
+/// Literal Unix backslashes round-trip as filename characters.
 #[cfg(unix)]
 #[test]
 fn sources_with_backslashes_are_encoded_and_decoded() {
@@ -2131,6 +2237,7 @@ fn sources_with_backslashes_are_encoded_and_decoded() {
     );
 }
 
+/// Launching through an alias resolves the map beside the target.
 #[cfg(unix)]
 #[test]
 fn runtime_resolves_symlinked_bundle_to_sibling_map() {
@@ -2169,6 +2276,7 @@ fn publishing_through_symlink_uses_target_map() {
     }
 }
 
+/// Relative source paths must use the resolved output directory.
 #[cfg(unix)]
 #[test]
 fn runtime_resolves_sources_from_symlinked_output_directory() {
@@ -2195,6 +2303,7 @@ fn runtime_resolves_sources_from_symlinked_output_directory() {
     assert_remapped(&stderr);
 }
 
+/// Retained old functions reject the new map while rebuilt functions use it.
 #[test]
 fn rebuilt_bundle_at_same_path_declines_stale_remap() {
     // Bundle A stays imported while its file is rebuilt in place as bundle B;
@@ -2262,8 +2371,16 @@ fn rebuilt_bundle_at_same_path_declines_stale_remap() {
         1,
         "exactly one traceback must print: {stderr}"
     );
+    let driver = dir.path().join("driver.py");
+    let code = fs::read_to_string(&driver).expect("read driver");
+    let (setup, _) = code.rsplit_once("old.boom()").expect("driver call");
+    fs::write(&driver, format!("{setup}del old\nload('current').boom()\n"))
+        .expect("rebuild driver");
+    let (_, _, stderr) = run_python(&driver, &[]);
+    assert!(stderr.contains("main_v2.py\", line 6, in boom"), "{stderr}");
 }
 
+/// A placeholder in the docstring cannot intercept the runtime digest.
 #[test]
 fn digest_survives_entry_docstring_with_placeholder() {
     // The entry docstring can precede the injected prologue in the emitted
@@ -2299,6 +2416,7 @@ fn digest_survives_entry_docstring_with_placeholder() {
     );
 }
 
+/// An output with no parent component resolves relative to the working directory.
 #[test]
 fn bare_output_filename_anchors_sources_to_current_directory() {
     let dir = fixture_project();
@@ -2329,6 +2447,7 @@ fn bare_output_filename_anchors_sources_to_current_directory() {
     );
 }
 
+/// Manual hooks render the supplied traceback even after the exception is cleared.
 #[test]
 fn runtime_renders_the_traceback_passed_to_excepthook() {
     let dir = make_project(&[
@@ -2356,6 +2475,7 @@ fn runtime_renders_the_traceback_passed_to_excepthook() {
     assert!(stderr.contains("saved traceback kaboom"), "{stderr}");
 }
 
+/// A synthesized wrapper call maps to its originating import.
 #[test]
 fn wrapper_initialization_call_maps_to_import_site() {
     let dir = make_project(&[
@@ -2382,6 +2502,7 @@ fn wrapper_initialization_call_maps_to_import_site() {
     );
 }
 
+/// Restore renamed definitions while preserving nested generator and lambda names.
 #[test]
 fn renamed_function_frames_use_original_names() {
     let dir = make_project(&[
@@ -2427,6 +2548,7 @@ fn renamed_function_frames_use_original_names() {
     );
 }
 
+/// Line mappings cannot justify generated column indicators.
 #[test]
 fn mapped_frames_omit_generated_pep657_carets() {
     if !python_at_least(11) {
@@ -2449,6 +2571,7 @@ fn mapped_frames_omit_generated_pep657_carets() {
     );
 }
 
+/// Non-UTF-8 source names round-trip through URL encoding and filesystem decoding.
 #[cfg(target_os = "linux")]
 #[test]
 fn non_utf8_source_paths_are_encoded_and_decoded() {
@@ -2504,4 +2627,39 @@ fn non_utf8_source_paths_are_encoded_and_decoded() {
         stderr.contains("raise ValueError(\"non-utf8 path kaboom\")"),
         "the runtime must reopen the original non-UTF-8 path: {stderr}"
     );
+}
+
+/// Map staging must fit alongside any valid final basename.
+#[cfg(unix)]
+#[test]
+fn long_bundle_basename_can_publish_map() {
+    let dir = fixture_project();
+    let output = dir.path().join(format!("{}.py", "a".repeat(228)));
+    let (ok, _, stderr) = run_cribo(&[
+        "--entry",
+        &entry_arg(&dir),
+        "--output",
+        &output.to_string_lossy(),
+        "--sourcemap",
+    ]);
+    assert!(ok, "{stderr}");
+    assert!(output.with_extension("py.map").is_file());
+}
+
+/// An invalid map destination must leave the previous bundle untouched.
+#[test]
+fn map_directory_preserves_bundle() {
+    let dir = fixture_project();
+    let output = dir.path().join("bundle.py");
+    fs::write(&output, "original").expect("previous bundle");
+    fs::create_dir_all(output.with_extension("py.map")).expect("directory at map path");
+    let (ok, _, _) = run_cribo(&[
+        "--entry",
+        &entry_arg(&dir),
+        "--output",
+        &output.to_string_lossy(),
+        "--sourcemap",
+    ]);
+    assert!(!ok);
+    assert_eq!(fs::read_to_string(output).expect("bundle"), "original");
 }
