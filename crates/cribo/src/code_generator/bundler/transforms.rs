@@ -2014,15 +2014,9 @@ impl Bundler<'_> {
                 }
             }
             Expr::Compare(compare) => {
-                Self::transform_expr_for_module_vars_with_locals(
-                    &mut compare.left,
-                    module_level_vars,
-                    local_vars,
-                    module_var_name,
-                );
-                for comp in &mut compare.comparators {
+                for operand in &mut compare.operands {
                     Self::transform_expr_for_module_vars_with_locals(
-                        comp,
+                        operand,
                         module_level_vars,
                         local_vars,
                         module_var_name,
@@ -2260,8 +2254,8 @@ impl Bundler<'_> {
             .value
             .iter_mut()
             .filter_map(|part| match part {
-                ruff_python_ast::FStringPart::FString(f) => Some(&mut *f.elements),
-                ruff_python_ast::FStringPart::Literal(_) => None,
+                ruff_python_ast::FStringPartMut::FString(f) => Some(&mut *f.elements),
+                ruff_python_ast::FStringPartMut::Literal(_) => None,
             })
             .flatten()
             .filter_map(|elem| elem.as_interpolation_mut());

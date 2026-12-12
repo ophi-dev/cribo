@@ -1295,7 +1295,7 @@ impl<'a> SourceOrderVisitor<'a> for ImportDiscoveryVisitor<'a> {
             // referenced there resolve to enclosing bindings; targets are then
             // introduced sequentially, each visible to the following clauses
             Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
-                let generators = match expr {
+                let generators: &[ruff_python_ast::Comprehension] = match expr {
                     Expr::ListComp(comp) => &comp.generators,
                     Expr::SetComp(comp) => &comp.generators,
                     Expr::DictComp(comp) => &comp.generators,

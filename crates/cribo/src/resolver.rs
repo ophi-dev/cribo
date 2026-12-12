@@ -1032,8 +1032,7 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for UnbundlablePatternDetector {
             }
         }
         if let Expr::Compare(compare) = expr
-            && (Self::mentions_module_type(&compare.left)
-                || compare.comparators.iter().any(Self::mentions_module_type))
+            && compare.operands.iter().any(Self::mentions_module_type)
         {
             self.found = true;
             return;

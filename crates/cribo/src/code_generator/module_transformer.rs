@@ -398,7 +398,7 @@ impl ruff_python_ast::visitor::transformer::Transformer for ImportGlobalRewriter
             // the FIRST iterable in the enclosing scope; targets then apply to
             // the following clauses and the element expressions sequentially
             Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
-                let generators = match expr {
+                let generators: &mut [ruff_python_ast::Comprehension] = match expr {
                     Expr::ListComp(comp) => &mut comp.generators,
                     Expr::SetComp(comp) => &mut comp.generators,
                     Expr::DictComp(comp) => &mut comp.generators,
@@ -1451,15 +1451,9 @@ pub(crate) fn transform_expr_for_module_vars(
             }
         }
         Expr::Compare(cmp) => {
-            transform_expr_for_module_vars(
-                &mut cmp.left,
-                module_level_vars,
-                module_var_name,
-                python_version,
-            );
-            for comp in &mut cmp.comparators {
+            for operand in &mut cmp.operands {
                 transform_expr_for_module_vars(
-                    comp,
+                    operand,
                     module_level_vars,
                     module_var_name,
                     python_version,
@@ -2784,9 +2778,8 @@ pub(crate) fn transform_expr_for_builtin_shadowing(
             }
         }
         Expr::Compare(compare) => {
-            transform_expr_for_builtin_shadowing(&mut compare.left, builtin_locals);
-            for comparator in &mut compare.comparators {
-                transform_expr_for_builtin_shadowing(comparator, builtin_locals);
+            for operand in &mut compare.operands {
+                transform_expr_for_builtin_shadowing(operand, builtin_locals);
             }
         }
         Expr::Subscript(subscript) => {
