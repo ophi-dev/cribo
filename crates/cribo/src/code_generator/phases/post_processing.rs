@@ -902,9 +902,9 @@ mod tests {
             capture_statements: vec![],
         };
 
-        assert!(output.proxy_statements.is_empty());
-        assert!(output.alias_statements.is_empty());
-        assert!(output.namespace_attachments.is_empty());
+        assert_eq!(output.proxy_statements.len(), 0);
+        assert_eq!(output.alias_statements.len(), 0);
+        assert_eq!(output.namespace_attachments.len(), 0);
     }
 
     #[test]
@@ -943,7 +943,7 @@ mod tests {
 
         PostProcessingPhase::insert_proxy_statements(proxy_statements, &mut final_body);
 
-        assert!(final_body.is_empty());
+        assert_eq!(final_body.len(), 0);
     }
 
     #[test]

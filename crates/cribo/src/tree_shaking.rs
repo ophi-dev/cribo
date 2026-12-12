@@ -1514,7 +1514,7 @@ mod tests {
                 ScopePath::root(1, ScopeKind::Function).child(2, ScopeKind::Class),
             ),
         });
-        assert!(module.side_effect_items.is_empty());
+        assert_eq!(module.side_effect_items.len(), 0);
 
         let shaker = TreeShaker::from_graph(&graph, &resolver);
         assert!(!shaker.module_has_side_effects(module_id));
