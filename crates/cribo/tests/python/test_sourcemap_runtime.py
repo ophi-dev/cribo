@@ -8,6 +8,7 @@ Tests are discovered automatically: every module-level callable whose name
 starts with ``test_`` runs once, receiving the runtime instance.
 """
 
+import importlib.machinery
 import importlib.util
 import os
 import sys
@@ -322,7 +323,7 @@ def test_percent_decode_restores_non_utf8_unix_paths(rt):
     assert os.fsencode(decoded) == b"odd\xff/name.py"
 
 
-def test_cached_transitive_dependency_is_restored(rt):
+def test_cached_dependency_stays_visible_to_other_threads(rt):
     with tempfile.TemporaryDirectory() as directory:
         shadow = os.path.join(directory, "re.py")
         with open(shadow, "w", encoding="utf-8") as handle:
@@ -331,14 +332,31 @@ def test_cached_transitive_dependency_is_restored(rt):
         project_re = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(project_re)
         modules = sys.modules.copy()
+        observed = []
+        loader = importlib.machinery.SourceFileLoader
+        execute = loader.exec_module
+
+        def observe(self, module):
+            execute(self, module)
+            if module.__name__ == "traceback":
+                worker = threading.Thread(
+                    target=lambda: observed.append(__import__("re"))
+                )
+                worker.start()
+                worker.join(timeout=3)
+
         try:
+            loader.exec_module = observe
             sys.modules["re"] = project_re
             sys.modules.pop("traceback", None)
             sys.modules.pop("textwrap", None)
             traceback = rt._import("traceback", os.path.join(directory, "bundle.py"))
             assert traceback.format_exception_only(ValueError, ValueError("boom"))
             assert sys.modules["re"] is project_re
+            assert observed == [project_re], observed
+            assert not hasattr(project_re, "IGNORECASE")
         finally:
+            loader.exec_module = execute
             sys.modules.update(modules)
 
 

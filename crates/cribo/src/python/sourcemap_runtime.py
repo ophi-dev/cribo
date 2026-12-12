@@ -20,7 +20,6 @@ def _cribo_sm_import(
     *,
     _sys=_cribo_sys,
     _getattr=getattr,
-    _set=set,
     _import=__import__,
     _isinstance=isinstance,
     _str=str,
@@ -91,20 +90,105 @@ def _cribo_sm_import(
     get_ident = _sys.modules["_thread"].get_ident
     owner = get_ident()
 
+    def resolve(fullname, path):
+        spec = (
+            bootstrap.BuiltinImporter.find_spec(fullname)
+            or bootstrap.FrozenImporter.find_spec(fullname)
+            or external.PathFinder.find_spec(fullname, path)
+        )
+        if spec is None:
+            raise ModuleNotFoundError(fullname, name=fullname)
+        return spec
+
     class StdlibFinder:
         def find_spec(self, fullname, path=None, target=None):
             if path is not None or get_ident() != owner:
                 return None
-            spec = (
-                bootstrap.BuiltinImporter.find_spec(fullname)
-                or bootstrap.FrozenImporter.find_spec(fullname)
-                or external.PathFinder.find_spec(fullname, filtered)
-            )
-            if spec is None:
-                raise ModuleNotFoundError(fullname, name=fullname)
-            return spec
+            return resolve(fullname, filtered)
 
     finder = StdlibFinder()
+
+    def load_private():
+        """Load a separate Python dependency graph without touching sys.modules.
+
+        Supply both a private import function and a private sys.modules view:
+        libraries such as enum register symbols on the defining module.
+        Native and frozen dependencies retain their interpreter identities.
+        """
+        builtins = _sys.modules["builtins"]
+        local_sys = builtins.type(_sys)("sys")
+        local_sys.__getattr__ = lambda attr: _getattr(_sys, attr)
+        private = {"sys": local_sys}
+        local_sys.modules = private
+        namespace = builtins.vars(builtins).copy()
+
+        def load(fullname):
+            if fullname in private:
+                return private[fullname]
+            parent_name, _, child = fullname.rpartition(".")
+            parent = load(parent_name) if parent_name else None
+            # A package may register aliases while its initializer runs.
+            if fullname in private:
+                return private[fullname]
+            spec = resolve(fullname, filtered if parent is None else parent.__path__)
+            if spec.origin in ("built-in", "frozen") or _isinstance(
+                spec.loader, external.ExtensionFileLoader
+            ):
+                cached = _sys.modules.get(fullname)
+                if (
+                    cached is not None
+                    and _getattr(_getattr(cached, "__spec__", None), "origin", None)
+                    == spec.origin
+                ):
+                    private[fullname] = cached
+                    return cached
+            module = bootstrap.module_from_spec(spec)
+            module.__dict__["__builtins__"] = namespace
+            private[fullname] = module
+            try:
+                spec.loader.exec_module(module)
+            except _bex:
+                private.pop(fullname, None)
+                raise
+            if parent is not None:
+                builtins.setattr(parent, child, module)
+            return module
+
+        def private_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if level:
+                name = bootstrap._resolve_name(name, globals["__spec__"].parent, level)
+            module = load(name)
+            if not fromlist:
+                return private[name.partition(".")[0]]
+            if builtins.hasattr(module, "__path__"):
+                bootstrap._handle_fromlist(module, fromlist, load)
+            return module
+
+        namespace["__import__"] = private_import
+        return load(name)
+
+    def needs_private_import():
+        # Python consults its cache before finders, even for transitive imports.
+        if os_mod is None:
+            return False
+        stdlib = _getattr(_sys, "stdlib_module_names", None)
+        for key, module in _sys.modules.copy().items():
+            if "." in key or (stdlib is not None and key not in stdlib):
+                continue
+            spec = _getattr(module, "__spec__", None)
+            origin = _getattr(spec, "origin", None)
+            if not _isinstance(origin, _str) or origin in ("built-in", "frozen"):
+                continue
+            parent = os_mod.path.dirname(origin)
+            if _getattr(spec, "submodule_search_locations", None) is not None:
+                parent = os_mod.path.dirname(parent)
+            if os_mod.path.normcase(os_mod.path.abspath(parent)) not in resolved:
+                continue
+            alternative = external.PathFinder.find_spec(key, filtered)
+            if alternative is not None and alternative.origin != origin:
+                return True
+        return False
+
     # Serialize the cache check with other imports of this particular module.
     # Never wait for a dependency while holding the interpreter import lock.
     with bootstrap._ModuleLockManager(name):
@@ -114,46 +198,14 @@ def _cribo_sm_import(
             cached_spec = _getattr(cached, "__spec__", None)
             if spec.origin and _getattr(cached_spec, "origin", None) == spec.origin:
                 return cached
-        # Cached imports bypass every finder, including dependencies of the
-        # requested module. Isolate shadowing packages and their children for
-        # the duration of this import and put the host's cache back afterward.
-        modules = _sys.modules.copy()
-        shadows = {name} if cached is not None else _set()
-        stdlib = _getattr(_sys, "stdlib_module_names", None)
-        if os_mod is not None:
-            for key, module in modules.items():
-                if "." in key or (stdlib is not None and key not in stdlib):
-                    continue
-                spec = _getattr(module, "__spec__", None)
-                origin = _getattr(spec, "origin", None)
-                if not origin or origin in ("built-in", "frozen"):
-                    continue
-                parent = os_mod.path.dirname(origin)
-                if _getattr(spec, "submodule_search_locations", None) is not None:
-                    parent = os_mod.path.dirname(parent)
-                if os_mod.path.normcase(os_mod.path.abspath(parent)) not in resolved:
-                    continue
-                alternative = external.PathFinder.find_spec(key, filtered)
-                if alternative is not None and alternative.origin != origin:
-                    shadows.add(key)
-        displaced = {}
+            return load_private()
+        if needs_private_import():
+            return load_private()
         finders = _sys.meta_path
         finders.insert(0, finder)
         try:
-            if shadows:
-                for key, module in modules.items():
-                    if (
-                        key.partition(".")[0] in shadows
-                        and _sys.modules.get(key) is module
-                    ):
-                        displaced[key] = _sys.modules.pop(key)
             return _import(name)
         finally:
-            if displaced:
-                for key in _sys.modules.copy():
-                    if key.partition(".")[0] in shadows and key not in modules:
-                        _sys.modules.pop(key, None)
-                _sys.modules.update(displaced)
             finders.remove(finder)
 
 

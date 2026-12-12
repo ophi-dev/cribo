@@ -7,7 +7,7 @@ input_file: crates/cribo/tests/fixtures/sourcemap_wrapper/main.py
 # https://github.com/ophidiarium/cribo
 
 import sys as _cribo_sys
-def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getattr, _set=set, _import=__import__, _isinstance=isinstance, _str=str, _bex=BaseException):
+def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getattr, _import=__import__, _isinstance=isinstance, _str=str, _bex=BaseException):
     """Import a stdlib module immune to script-directory shadowing.\n\n    The bundle's directory can reach `sys.path` several ways: as `sys.path[0]`\n    (direct execution), via `PYTHONPATH`, or not at all under `runpy` (where\n    `sys.path[0]` is the *driver's* directory) — so the bundle's own path is\n    passed in explicitly and every equivalent entry is removed.\n    A temporary finder filters top-level imports only on this thread. Normal\n    Python imports retain their per-module locks, and neither sys.path nor\n    the global import lock needs to be held across module execution.\n    """
     saved_path = _sys.path
     os_mod = _sys.modules.get("os")
@@ -54,16 +54,86 @@ def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getatt
     get_ident = _sys.modules["_thread"].get_ident
     owner = get_ident()
 
+    def resolve(fullname, path):
+        spec = bootstrap.BuiltinImporter.find_spec(fullname) or bootstrap.FrozenImporter.find_spec(fullname) or external.PathFinder.find_spec(fullname, path)
+        if spec is None:
+            raise ModuleNotFoundError(fullname, name=fullname)
+        return spec
+
     class StdlibFinder:
 
         def find_spec(self, fullname, path=None, target=None):
             if path is not None or get_ident() != owner:
                 return None
-            spec = bootstrap.BuiltinImporter.find_spec(fullname) or bootstrap.FrozenImporter.find_spec(fullname) or external.PathFinder.find_spec(fullname, filtered)
-            if spec is None:
-                raise ModuleNotFoundError(fullname, name=fullname)
-            return spec
+            return resolve(fullname, filtered)
     finder = StdlibFinder()
+
+    def load_private():
+        """Load a separate Python dependency graph without touching sys.modules.\n\n        Supply both a private import function and a private sys.modules view:\n        libraries such as enum register symbols on the defining module.\n        Native and frozen dependencies retain their interpreter identities.\n        """
+        builtins = _sys.modules["builtins"]
+        local_sys = builtins.type(_sys)("sys")
+        local_sys.__getattr__ = lambda attr: _getattr(_sys, attr)
+        private = {"sys": local_sys}
+        local_sys.modules = private
+        namespace = builtins.vars(builtins).copy()
+
+        def load(fullname):
+            if fullname in private:
+                return private[fullname]
+            parent_name, _, child = fullname.rpartition(".")
+            parent = load(parent_name) if parent_name else None
+            if fullname in private:
+                return private[fullname]
+            spec = resolve(fullname, filtered if parent is None else parent.__path__)
+            if spec.origin in ("built-in", "frozen") or _isinstance(spec.loader, external.ExtensionFileLoader):
+                cached = _sys.modules.get(fullname)
+                if cached is not None and _getattr(_getattr(cached, "__spec__", None), "origin", None) == spec.origin:
+                    private[fullname] = cached
+                    return cached
+            module = bootstrap.module_from_spec(spec)
+            module.__dict__["__builtins__"] = namespace
+            private[fullname] = module
+            try:
+                spec.loader.exec_module(module)
+            except _bex:
+                private.pop(fullname, None)
+                raise
+            if parent is not None:
+                builtins.setattr(parent, child, module)
+            return module
+
+        def private_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if level:
+                name = bootstrap._resolve_name(name, globals["__spec__"].parent, level)
+            module = load(name)
+            if not fromlist:
+                return private[name.partition(".")[0]]
+            if builtins.hasattr(module, "__path__"):
+                bootstrap._handle_fromlist(module, fromlist, load)
+            return module
+        namespace["__import__"] = private_import
+        return load(name)
+
+    def needs_private_import():
+        if os_mod is None:
+            return False
+        stdlib = _getattr(_sys, "stdlib_module_names", None)
+        for key, module in _sys.modules.copy().items():
+            if "." in key or stdlib is not None and key not in stdlib:
+                continue
+            spec = _getattr(module, "__spec__", None)
+            origin = _getattr(spec, "origin", None)
+            if not _isinstance(origin, _str) or origin in ("built-in", "frozen"):
+                continue
+            parent = os_mod.path.dirname(origin)
+            if _getattr(spec, "submodule_search_locations", None) is not None:
+                parent = os_mod.path.dirname(parent)
+            if os_mod.path.normcase(os_mod.path.abspath(parent)) not in resolved:
+                continue
+            alternative = external.PathFinder.find_spec(key, filtered)
+            if alternative is not None and alternative.origin != origin:
+                return True
+        return False
     with bootstrap._ModuleLockManager(name):
         cached = _sys.modules.get(name)
         if cached is not None:
@@ -71,40 +141,14 @@ def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getatt
             cached_spec = _getattr(cached, "__spec__", None)
             if spec.origin and _getattr(cached_spec, "origin", None) == spec.origin:
                 return cached
-        modules = _sys.modules.copy()
-        shadows = {name} if cached is not None else _set()
-        stdlib = _getattr(_sys, "stdlib_module_names", None)
-        if os_mod is not None:
-            for key, module in modules.items():
-                if "." in key or stdlib is not None and key not in stdlib:
-                    continue
-                spec = _getattr(module, "__spec__", None)
-                origin = _getattr(spec, "origin", None)
-                if not origin or origin in ("built-in", "frozen"):
-                    continue
-                parent = os_mod.path.dirname(origin)
-                if _getattr(spec, "submodule_search_locations", None) is not None:
-                    parent = os_mod.path.dirname(parent)
-                if os_mod.path.normcase(os_mod.path.abspath(parent)) not in resolved:
-                    continue
-                alternative = external.PathFinder.find_spec(key, filtered)
-                if alternative is not None and alternative.origin != origin:
-                    shadows.add(key)
-        displaced = {}
+            return load_private()
+        if needs_private_import():
+            return load_private()
         finders = _sys.meta_path
         finders.insert(0, finder)
         try:
-            if shadows:
-                for key, module in modules.items():
-                    if key.partition(".")[0] in shadows and _sys.modules.get(key) is module:
-                        displaced[key] = _sys.modules.pop(key)
             return _import(name)
         finally:
-            if displaced:
-                for key in _sys.modules.copy():
-                    if key.partition(".")[0] in shadows and key not in modules:
-                        _sys.modules.pop(key, None)
-                _sys.modules.update(displaced)
             finders.remove(finder)
 class _CriboSmStream(object):
     """Byte-at-a-time reader over an iterator of byte chunks.\n\n    Keyword-only defaults snapshot the builtins at definition time (before any\n    bundled user code runs), so later shadowing of e.g. `len` cannot break the\n    reader — the same idiom cribo's generated module proxies use.\n    """

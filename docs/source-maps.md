@@ -208,9 +208,10 @@ Decisions made (or refined) during implementation:
 - **The runtime imports its standard library dependencies at startup.**
   It skips the script directory and reuses a cached module only when its
   origin matches the filtered lookup. If the host already loaded a project
-  module under the same name, the runtime keeps a separate reference to the
-  standard library module and restores the host's entry in `sys.modules`.
-  This also covers project modules that shadow dependencies of those imports.
+  module under the same name, the runtime loads the affected Python modules
+  into a private namespace. The host's cache stays visible to other threads
+  throughout bootstrap. This also covers project modules that shadow
+  dependencies of those imports.
   Map location checks, environment reads, file access, and decoding all remain
   deferred to the first exception.
 - **Snapshot integration:** fixtures under `crates/cribo/tests/fixtures/` whose
