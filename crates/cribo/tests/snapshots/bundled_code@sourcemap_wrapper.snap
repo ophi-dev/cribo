@@ -10,20 +10,21 @@ import sys as _cribo_sys
 def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getattr, _import=__import__, _isinstance=isinstance, _str=str, _bex=BaseException):
     """Import a stdlib module immune to script-directory shadowing.\n\n    The bundle's directory can reach `sys.path` several ways: as `sys.path[0]`\n    (direct execution), via `PYTHONPATH`, or not at all under `runpy` (where\n    `sys.path[0]` is the *driver's* directory) — so the bundle's own path is\n    passed in explicitly and every equivalent entry is removed.\n    A temporary finder filters top-level imports only on this thread. Normal\n    Python imports retain their per-module locks, and neither sys.path nor\n    the global import lock needs to be held across module execution.\n    """
     saved_path = _sys.path
-    candidates = []
-    if saved_path and _isinstance(saved_path[0], _str):
-        candidates.append(saved_path[0])
+    os_mod = _sys.modules.get("os")
+    candidates = ["."]
     if script_path and _isinstance(script_path, _str):
         cut = script_path.rfind("/")
         cut_windows = script_path.rfind("\\")
         if cut_windows > cut:
             cut = cut_windows
-        candidates.append(script_path[:cut] if cut >= 0 else ".")
+        candidates.append(script_path[:cut + 1] if cut >= 0 else ".")
+        if os_mod is not None:
+            candidates.append(os_mod.path.dirname(os_mod.path.realpath(script_path)))
     trimmed = []
     for candidate in candidates:
         trimmed.append(candidate.rstrip("/\\") or candidate)
     filtered = []
-    for entry in saved_path[1:]:
+    for entry in saved_path:
         if _isinstance(entry, _str):
             if entry in ("", ".", "./"):
                 continue
@@ -31,8 +32,7 @@ def _cribo_sm_import(name, script_path=None, *, _sys=_cribo_sys, _getattr=getatt
             if stripped in trimmed:
                 continue
         filtered.append(entry)
-    os_mod = _sys.modules.get("os")
-    if os_mod is not None and trimmed:
+    if os_mod is not None:
         resolved = []
         for candidate in trimmed:
             try:
@@ -527,7 +527,7 @@ class _CriboSourceMapRuntime(object):
         if location is None:
             return None
         map_path, map_dir, verify = location
-        json = self._import("json")
+        json = self._import("json", self._bundle_anchor)
         handle = _open(self._bundle_anchor if map_path is None else map_path, "rb")
         try:
             if map_path is None:
@@ -737,15 +737,15 @@ class _CriboSourceMapRuntime(object):
             text = "<exception str() failed>"
         return "%s: %s\n" % (name, text) if text else "%s\n" % name
 
-    def _write_exception_only(self, exc, write, *, _type=type, _getattr=getattr, _bex=BaseException):
+    def _write_exception_only(self, exc, captured, write, *, _getattr=getattr, _bex=BaseException):
         """Write the exception line(s) with full standard-library fidelity.\n\n        `traceback.format_exception_only` supplies the interpreter's\n        specialized rendering — SyntaxError source line and caret, NameError /\n        AttributeError \"Did you mean\" suggestions, and `__notes__` — so the\n        remapped output matches the default hook. Falls back to the minimal\n        line (plus notes) when the traceback module is unavailable.\n        """
-        try:
-            te = self._traceback.TracebackException(_type(exc), exc, _getattr(exc, "__traceback__", None), lookup_lines=False)
-            for line in te.format_exception_only():
-                write(line)
-            return
-        except _bex:
-            pass
+        if captured is not None:
+            try:
+                for line in captured.format_exception_only():
+                    write(line)
+                return
+            except _bex:
+                pass
         write(self._exception_line(exc))
         notes = _getattr(exc, "__notes__", None)
         if notes:
@@ -757,6 +757,11 @@ class _CriboSourceMapRuntime(object):
 
     def _render(self, exc_value, traceback_obj, maps_by_file, write, *, _getattr=getattr, _set=set, _id=id, _list=list, _reversed=reversed, _enumerate=enumerate, _type=type, _bex=BaseException):
         """Render the exception (with its cause/context chain) like CPython."""
+        try:
+            options = {"compact": True} if self._sys.version_info >= (3, 10) else {}
+            captured = self._traceback.TracebackException(_type(exc_value), exc_value, traceback_obj, limit=self._sys.maxsize, lookup_lines=False, **options)
+        except _bex:
+            captured = None
         chain = []
         exc = exc_value
         seen = _set()
@@ -766,16 +771,18 @@ class _CriboSourceMapRuntime(object):
             context = _getattr(exc, "__context__", None)
             suppress = _getattr(exc, "__suppress_context__", False)
             if cause is not None:
-                chain.append((exc, "cause"))
+                chain.append((exc, "cause", captured))
+                captured = _getattr(captured, "__cause__", None)
                 exc = cause
             elif context is not None and not suppress:
-                chain.append((exc, "context"))
+                chain.append((exc, "context", captured))
+                captured = _getattr(captured, "__context__", None)
                 exc = context
             else:
-                chain.append((exc, None))
+                chain.append((exc, None, captured))
                 exc = None
         ordered = _list(_reversed(chain))
-        for index, (exc, link) in _enumerate(ordered):
+        for index, (exc, link, captured) in _enumerate(ordered):
             if index > 0:
                 if link == "cause":
                     write("\nThe above exception was the direct cause of the following exception:\n\n")
@@ -784,18 +791,10 @@ class _CriboSourceMapRuntime(object):
             tb = traceback_obj if exc is exc_value else _getattr(exc, "__traceback__", None)
             limit = self._effective_tb_limit()
             if tb is not None and (limit is None or limit > 0):
-                total_frames = 0
-                probe = tb
-                while probe is not None:
-                    total_frames += 1
-                    probe = probe.tb_next
-                try:
-                    summaries = self._traceback.TracebackException(_type(exc), exc, tb, limit=total_frames, lookup_lines=False).stack
-                except _bex:
-                    summaries = None
+                summaries = _getattr(captured, "stack", None)
                 write("Traceback (most recent call last):\n")
                 self._write_frames(tb, maps_by_file, write, limit, summaries)
-            self._write_exception_only(exc, write)
+            self._write_exception_only(exc, captured, write)
 
     def _try_render(self, exc_value, traceback_obj, prefix, *, _getattr=getattr, _bex=BaseException, _set=set, _len=len):
         """Attempt a remapped rendering to stderr; True on success.\n\n        Never raises and never masks the original exception: any failure in\n        this runtime returns False so callers can delegate to the previous\n        hook.\n        """

@@ -36,20 +36,25 @@ def _cribo_sm_import(
     the global import lock needs to be held across module execution.
     """
     saved_path = _sys.path
-    candidates = []
-    if saved_path and _isinstance(saved_path[0], _str):
-        candidates.append(saved_path[0])
+    # Isolated interpreters may start with a stdlib directory or ZIP.
+    # Exclude only the working directory and the actual bundle directory.
+    os_mod = _sys.modules.get("os")
+    candidates = ["."]
     if script_path and _isinstance(script_path, _str):
         cut = script_path.rfind("/")
         cut_windows = script_path.rfind("\\")
         if cut_windows > cut:
             cut = cut_windows
-        candidates.append(script_path[:cut] if cut >= 0 else ".")
+        candidates.append(script_path[: cut + 1] if cut >= 0 else ".")
+        if os_mod is not None:
+            # CPython can place the resolved directory in sys.path even
+            # when __file__ uses a symlink (including /var on macOS).
+            candidates.append(os_mod.path.dirname(os_mod.path.realpath(script_path)))
     trimmed = []
     for candidate in candidates:
         trimmed.append(candidate.rstrip("/\\") or candidate)
     filtered = []
-    for entry in saved_path[1:]:
+    for entry in saved_path:
         if _isinstance(entry, _str):
             if entry in ("", ".", "./"):
                 continue
@@ -57,8 +62,7 @@ def _cribo_sm_import(
             if stripped in trimmed:
                 continue
         filtered.append(entry)
-    os_mod = _sys.modules.get("os")
-    if os_mod is not None and trimmed:
+    if os_mod is not None:
         resolved = []
         for candidate in trimmed:
             try:
@@ -741,7 +745,7 @@ class _CriboSourceMapRuntime(object):
         if location is None:
             return None
         map_path, map_dir, verify = location
-        json = self._import("json")
+        json = self._import("json", self._bundle_anchor)
 
         handle = _open(self._bundle_anchor if map_path is None else map_path, "rb")
         try:
@@ -1015,7 +1019,7 @@ class _CriboSourceMapRuntime(object):
         return "%s: %s\n" % (name, text) if text else "%s\n" % name
 
     def _write_exception_only(
-        self, exc, write, *, _type=type, _getattr=getattr, _bex=BaseException
+        self, exc, captured, write, *, _getattr=getattr, _bex=BaseException
     ):
         """Write the exception line(s) with full standard-library fidelity.
 
@@ -1025,18 +1029,13 @@ class _CriboSourceMapRuntime(object):
         remapped output matches the default hook. Falls back to the minimal
         line (plus notes) when the traceback module is unavailable.
         """
-        try:
-            te = self._traceback.TracebackException(
-                _type(exc),
-                exc,
-                _getattr(exc, "__traceback__", None),
-                lookup_lines=False,
-            )
-            for line in te.format_exception_only():
-                write(line)
-            return
-        except _bex:
-            pass
+        if captured is not None:
+            try:
+                for line in captured.format_exception_only():
+                    write(line)
+                return
+            except _bex:
+                pass
         write(self._exception_line(exc))
         notes = _getattr(exc, "__notes__", None)
         if notes:
@@ -1063,6 +1062,20 @@ class _CriboSourceMapRuntime(object):
         _bex=BaseException,
     ):
         """Render the exception (with its cause/context chain) like CPython."""
+        # Capture the graph once. An explicit limit avoids truncating the
+        # first frames before _write_frames selects the last tracebacklimit.
+        try:
+            options = {"compact": True} if self._sys.version_info >= (3, 10) else {}
+            captured = self._traceback.TracebackException(
+                _type(exc_value),
+                exc_value,
+                traceback_obj,
+                limit=self._sys.maxsize,
+                lookup_lines=False,
+                **options,
+            )
+        except _bex:
+            captured = None
         chain = []
         exc = exc_value
         seen = _set()
@@ -1072,19 +1085,21 @@ class _CriboSourceMapRuntime(object):
             context = _getattr(exc, "__context__", None)
             suppress = _getattr(exc, "__suppress_context__", False)
             if cause is not None:
-                chain.append((exc, "cause"))
+                chain.append((exc, "cause", captured))
+                captured = _getattr(captured, "__cause__", None)
                 exc = cause
             elif context is not None and not suppress:
-                chain.append((exc, "context"))
+                chain.append((exc, "context", captured))
+                captured = _getattr(captured, "__context__", None)
                 exc = context
             else:
-                chain.append((exc, None))
+                chain.append((exc, None, captured))
                 exc = None
         # Print innermost first, like CPython. The link stored on an exception
         # describes its relation to its own inner exception — which is exactly
         # the one printed immediately before it.
         ordered = _list(_reversed(chain))
-        for index, (exc, link) in _enumerate(ordered):
+        for index, (exc, link, captured) in _enumerate(ordered):
             if index > 0:
                 if link == "cause":
                     write(
@@ -1105,29 +1120,10 @@ class _CriboSourceMapRuntime(object):
             )
             limit = self._effective_tb_limit()
             if tb is not None and (limit is None or limit > 0):
-                # Standard per-frame summaries (with PEP 657 positions on
-                # 3.11+) render the frames this runtime does not remap. The
-                # extraction passes an explicit limit spanning the whole
-                # traceback: left implicit, the traceback module would honor a
-                # positive sys.tracebacklimit by keeping the FIRST n frames,
-                # while this renderer (like the interpreter's C printer) keeps
-                # the LAST n — the truncated list would misalign or fall out
-                # of range against raw traceback indices in _write_frames,
-                # which applies the real limit itself.
-                total_frames = 0
-                probe = tb
-                while probe is not None:
-                    total_frames += 1
-                    probe = probe.tb_next
-                try:
-                    summaries = self._traceback.TracebackException(
-                        _type(exc), exc, tb, limit=total_frames, lookup_lines=False
-                    ).stack
-                except _bex:
-                    summaries = None
+                summaries = _getattr(captured, "stack", None)
                 write("Traceback (most recent call last):\n")
                 self._write_frames(tb, maps_by_file, write, limit, summaries)
-            self._write_exception_only(exc, write)
+            self._write_exception_only(exc, captured, write)
 
     def _try_render(
         self,

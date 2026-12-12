@@ -683,7 +683,7 @@ fn encode_map_url_into(text: &str, out: &mut String) {
             || character == '\u{7F}'
             || matches!(
                 character,
-                '%' | '#' | '?' | '"' | '<' | '>' | '\\' | '^' | '`' | '|'
+                '%' | '#' | '?' | ':' | '"' | '<' | '>' | '\\' | '^' | '`' | '|'
             )
         {
             let _ = std::fmt::Write::write_fmt(out, format_args!("%{:02X}", character as u32));

@@ -322,6 +322,35 @@ def test_percent_decode_restores_non_utf8_unix_paths(rt):
     assert os.fsencode(decoded) == b"odd\xff/name.py"
 
 
+def test_stdlib_can_be_first_on_embedded_path(rt):
+    original = sys.path
+    try:
+        sys.path = [os.path.dirname(threading.__file__)]
+        assert rt._import("threading", rt._bundle_anchor) is threading
+    finally:
+        sys.path = original
+
+
+def test_chain_formats_each_exception_once(rt):
+    calls = []
+
+    class CountedError(Exception):
+        def __str__(self):
+            calls.append(self.args[0])
+            return str(self.args[0])
+
+    current = None
+    for depth in range(40):
+        try:
+            raise CountedError(depth) from current
+        except CountedError as error:
+            current = error
+    output = []
+    rt._render(current, current.__traceback__, {}, output.append)
+    assert "".join(output).count("CountedError: ") == 40
+    assert sorted(calls) == list(range(40)), len(calls)
+
+
 def main():
     runtime_path = sys.argv[1]
     rt = load_runtime(runtime_path)

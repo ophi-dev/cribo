@@ -1384,7 +1384,7 @@ fn linked_comment_escapes_control_characters_in_names() {
     // A newline inside the output file name must not break out of the
     // sourceMappingURL comment (which would inject executable text).
     let dir = fixture_project();
-    let out = dir.path().join("bun\ndle.py");
+    let out = dir.path().join("report:bun\ndle.py");
     let (ok, _, stderr) = run_cribo(&[
         "--entry",
         &entry_arg(&dir),
@@ -1395,8 +1395,8 @@ fn linked_comment_escapes_control_characters_in_names() {
     assert!(ok, "bundling must succeed: {stderr}");
     let bundle = fs::read_to_string(&out).expect("read bundle");
     assert!(
-        bundle.contains("# sourceMappingURL=bun%0Adle.py.map"),
-        "control characters in the map name must be percent-encoded"
+        bundle.contains("# sourceMappingURL=report%3Abun%0Adle.py.map"),
+        "the link must remain relative and control characters must be escaped"
     );
     // The bundle must remain valid, runnable Python.
     let (ok, stdout, stderr) = run_python(&out, &[]);
